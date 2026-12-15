@@ -48,6 +48,14 @@ func buildOptionalPanels(idx *Index, raplDomains []RAPLPower) []OptionalPanel {
 	}
 	appendPanel(temperature)
 
+	zones := OptionalPanel{Title: "ACPI thermal zones"}
+	for _, sample := range idx.All("thermal_zone_temperature_c") {
+		if zone := sample.Labels["zone"]; zone != "" {
+			addOptionalSample(&zones, zone, sample, " °C")
+		}
+	}
+	appendPanel(zones)
+
 	rapl := OptionalPanel{Title: "RAPL power"}
 	for _, domain := range raplDomains {
 		rapl.Rows = append(rapl.Rows, OptionalRow{

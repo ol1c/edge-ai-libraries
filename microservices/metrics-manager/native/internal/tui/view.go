@@ -514,7 +514,11 @@ func (m Model) cpuSection() string {
 		formatPercent(cpu.UsageSystem),
 		formatPercent(cpu.UsageIdle))))
 	b.WriteString(field("frequency", formatFrequencyKHz(cpu.FrequencyKHz)))
-	b.WriteString(field("package temp", m.thresholdTemperature("cpu.temperatureC", cpu.PackageTempC)))
+	if !cpu.PackageTempC.OK && finiteReading(cpu.CoreMaxTempC) {
+		b.WriteString(field("core max temp", formatTemperature(cpu.CoreMaxTempC)))
+	} else {
+		b.WriteString(field("package temp", m.thresholdTemperature("cpu.temperatureC", cpu.PackageTempC)))
+	}
 	b.WriteString(field("package power", powerAgainstLimit(cpu.PackagePowerW, cpu.TDPW)))
 	b.WriteString(field("freq limits", frequencyLimits(cpu)))
 
@@ -853,7 +857,11 @@ func (m Model) npuSection() string {
 	b.WriteString(field("temperature", m.thresholdTemperature("npu.temperatureC", npu.TempC)))
 	b.WriteString(field("bandwidth", formatBandwidth(npu.BandwidthMBps)))
 	b.WriteString(field("memory", formatMebibytes(npu.MemoryMiB)))
-	b.WriteString(field("tile config", formatCount(npu.TileConfig)))
+	if !npu.TileConfig.OK && npu.MaxTiles.OK {
+		b.WriteString(field("max tiles", formatCount(npu.MaxTiles)))
+	} else {
+		b.WriteString(field("tile config", formatCount(npu.TileConfig)))
+	}
 	if npu.PowerState.OK {
 		b.WriteString(field("power state", npuPowerState(npu.PowerState)))
 	}

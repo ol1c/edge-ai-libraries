@@ -121,6 +121,120 @@ func TestBuildDashboardCPUSummary(t *testing.T) {
 	wantReading(t, "PackageTempC", d.CPU.PackageTempC, 47.5)
 }
 
+func TestBuildDashboardWindowsTelegraf(t *testing.T) {
+	const sample = `cpu_usage_idle{cpu="cpu-total",host="itest"} 93.5672514619883 1797330764000
+cpu_usage_system{cpu="cpu-total",host="itest"} 3.508771929824561 1797330764000
+cpu_usage_user{cpu="cpu-total",host="itest"} 2.6315789473684212 1797330764000
+mem_available_percent{host="itest"} 73.00307100611487 1797330764000
+mem_total{host="itest"} 3.3956319232e+10 1797330764000
+mem_used{host="itest"} 9.167163392e+09 1797330764000
+mem_used_percent{host="itest"} 26.996928993885128 1797330764000
+`
+	dashboard := buildFixture(t, sample)
+	wantReading(t, "UsageIdle", dashboard.CPU.UsageIdle, 93.5672514619883)
+	wantReading(t, "UsageSystem", dashboard.CPU.UsageSystem, 3.508771929824561)
+	wantReading(t, "UsageUser", dashboard.CPU.UsageUser, 2.6315789473684212)
+	wantReading(t, "TotalBytes", dashboard.Memory.TotalBytes, 33956319232)
+	wantReading(t, "UsedBytes", dashboard.Memory.UsedBytes, 9167163392)
+	wantReading(t, "UsedPercent", dashboard.Memory.UsedPercent, 26.996928993885128)
+	wantReading(t, "AvailablePercent", dashboard.Memory.AvailablePercent, 73.00307100611487)
+	if dashboard.CPU.PackageTempC.OK {
+		t.Error("missing CPU temperature reported as available")
+	}
+}
+
+func TestWindowsHardwareReadings(t *testing.T) {
+	dashboard := buildFixture(t, `thermal_zone_temperature_c{zone="TZ00_0"} 29.05
+cpu_core_class_cores{class="LPE",source="heuristic"} 4
+cpu_core_class_frequency_avg_hz{class="LPE",source="heuristic"} 1500000000
+npu_utilization 0
+npu_frequency_hz 650000000
+`)
+	if dashboard.CPU.PackageTempC.OK || dashboard.NPU.TempC.OK {
+		t.Fatal("ACPI zone attributed to CPU or NPU")
+	}
+	if len(dashboard.Optional) != 1 || len(dashboard.Optional[0].Rows) != 1 || dashboard.Optional[0].Rows[0].Label != "TZ00_0" {
+		t.Fatalf("unexpected thermal zones: %+v", dashboard.Optional)
+	}
+	if len(dashboard.CPU.Classes) != 1 || dashboard.CPU.Classes[0].Name != "LPE" {
+		t.Fatalf("unexpected core classes: %+v", dashboard.CPU.Classes)
+	}
+	wantReading(t, "LPE frequency", dashboard.CPU.Classes[0].FrequencyKHz, 1500000)
+	wantReading(t, "NPU utilization", dashboard.NPU.Utilization, 0)
+	wantReading(t, "NPU frequency", dashboard.NPU.FrequencyHz, 650000000)
+}
+
+func TestWindowsGPUReadings(t *testing.T) {
+	const sample = `gpu_engine_usage_usage{driver="WDDM",gpu_id="0",engine="Neural-13"} 89.317
+gpu_engine_usage_usage{driver="WDDM",gpu_id="0",engine="Copy-2"} 1
+gpu_engine_usage_usage{driver="WDDM",gpu_id="0",engine="Copy-7"} 2
+gpu_frequency_act_freq_hz{driver="WDDM",gpu_id="0",tile="gt0"} 2450000000
+gpu_frequency_cur_freq_hz{driver="WDDM",gpu_id="0",tile="gt0"} 2450000000
+gpu_frequency_min_freq_hz{driver="WDDM",gpu_id="0",tile="gt0"} 100000000
+gpu_frequency_max_freq_hz{driver="WDDM",gpu_id="0",tile="gt0"} 2450000000
+gpu_memory_smem_used_bytes{driver="WDDM",gpu_id="0"} 107249664
+gpu_memory_smem_total_bytes{driver="WDDM",gpu_id="0"} 19355101962
+gpu_temperature_temperature_c{driver="WDDM",gpu_id="0"} 39
+gpu_power_power_w{driver="WDDM",gpu_id="0",type="gpu_cur_power"} 2.6293
+gpu_power_power_w{driver="WDDM",gpu_id="0",type="pkg_cur_power"} 8.2
+gpu_client_engine_busiest{driver="WDDM",gpu_id="0",pid="42",comm="inference"} 88.9
+gpu_client_smem_used_bytes{driver="WDDM",gpu_id="0",pid="42",comm="inference"} 123456
+npu_utilization 0
+npu_temperature_c 26
+`
+	gpu := gpuFixture(t, sample)
+	if gpu.Driver != "WDDM" || len(gpu.Engines) != 3 || len(gpu.Tiles) != 1 || len(gpu.Processes) != 1 {
+		t.Fatalf("unexpected GPU: %+v", gpu)
+	}
+	wantReading(t, "GT temperature", gpu.TempC, 39)
+	wantReading(t, "graphics power", gpu.PowerW, 2.6293)
+	wantReading(t, "package power", gpu.PackagePowerW, 8.2)
+	wantReading(t, "shared memory", gpu.SharedUsedBytes, 107249664)
+	wantReading(t, "GPU frequency", gpu.Tiles[0].ActualMHz, 2450)
+	wantReading(t, "GPU minimum", gpu.Tiles[0].MinMHz, 100)
+	wantReading(t, "client usage", gpu.Processes[0].UsagePct, 88.9)
+	wantReading(t, "client memory", gpu.Processes[0].MemoryBytes, 123456)
+	view := renderFixture(t, sample)
+	for _, label := range []string{"WDDM", "Neural-13", "Copy-2", "Copy-7", "inference", "89.3%", "0.0%"} {
+		wantContains(t, view, label)
+	}
+}
+
+func TestWindowsPmtReadings(t *testing.T) {
+	const sample = `cpu_core_temperature_max_c 38
+powerstat_package_current_power_consumption_watts 18.06
+npu_temperature_c 43
+npu_power_w 12.207
+npu_frequency_hz 1025000000
+npu_frequency_max_hz 2050000000
+npu_max_tiles 3
+npu_memory_bytes 1898827776
+npu_bandwidth_bytes_per_second 24291300000
+`
+	dashboard := buildFixture(t, sample)
+	if dashboard.CPU.PackageTempC.OK || dashboard.NPU.TileConfig.OK {
+		t.Fatal("unreported hardware readings must stay absent")
+	}
+	wantReading(t, "core max", dashboard.CPU.CoreMaxTempC, 38)
+	wantReading(t, "package power", dashboard.CPU.PackagePowerW, 18.06)
+	wantReading(t, "NPU temperature", dashboard.NPU.TempC, 43)
+	wantReading(t, "NPU power", dashboard.NPU.PowerW, 12.207)
+	wantReading(t, "NPU frequency", dashboard.NPU.FrequencyHz, 1025000000)
+	wantReading(t, "NPU ceiling", dashboard.NPU.MaxFrequencyMHz, 2050)
+	wantReading(t, "NPU tile limit", dashboard.NPU.MaxTiles, 3)
+	wantReading(t, "NPU memory", dashboard.NPU.MemoryMiB, 1898827776.0/(1<<20))
+	wantReading(t, "NPU bandwidth", dashboard.NPU.BandwidthMBps, 24291.3)
+	view := renderFixture(t, sample)
+	wantContains(t, view, "core max temp")
+	wantContains(t, view, "max tiles")
+	withPackage := renderFixture(t, hostExposition+sample+"npu_tile_config 2\n")
+	wantContains(t, withPackage, "tile config")
+	wantContains(t, withPackage, "package temp")
+	if strings.Contains(withPackage, "core max temp") {
+		t.Fatal("core maximum replaced an available package temperature")
+	}
+}
+
 func TestBuildDashboardHost(t *testing.T) {
 	d := buildFixture(t, hostExposition)
 

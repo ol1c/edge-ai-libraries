@@ -173,6 +173,7 @@ type CPU struct {
 	// PackageTempC is the CPU package temperature, when a coretemp sensor
 	// is exposed.
 	PackageTempC Reading
+	CoreMaxTempC Reading
 
 	// The rest comes from intel_powerstat, which needs privileges the other
 	// CPU readings do not. On a host without the msr module, or with the
@@ -327,6 +328,7 @@ type NPU struct {
 	TempC         Reading
 	BandwidthMBps Reading
 	TileConfig    Reading
+	MaxTiles      Reading
 	MemoryMiB     Reading
 	PowerState    Reading
 
@@ -512,6 +514,7 @@ func buildCPU(idx *Index) CPU {
 		FrequencyKHz: scaleReading(idx.Value("cpu_frequency_avg_frequency_hz", nil), 1e3),
 		Classes:      buildCoreClasses(idx),
 		PackageTempC: packageTemp(idx),
+		CoreMaxTempC: idx.Value("cpu_core_temperature_max_c", nil),
 
 		PackagePowerW: idx.Value("powerstat_package_current_power_consumption_watts", nil),
 		TDPW:          idx.Value("powerstat_package_thermal_design_power_watts", nil),
@@ -918,6 +921,7 @@ func buildNPU(idx *Index) NPU {
 		TempC:         idx.Value("npu_temperature_c", nil),
 		BandwidthMBps: scaleReading(idx.Value("npu_bandwidth_bytes_per_second", nil), 1e6),
 		TileConfig:    idx.Value("npu_tile_config", nil),
+		MaxTiles:      statedLimit(idx.Value("npu_max_tiles", nil)),
 		MemoryMiB:     npuMemory(idx),
 		PowerState:    idx.Value("npu_power_state", nil),
 		// A ceiling of zero would be as meaningless here as it is for the

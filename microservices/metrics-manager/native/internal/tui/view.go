@@ -671,7 +671,7 @@ func (m Model) gpuSection(g GPU) string {
 
 	if len(g.Engines) > 0 {
 		b.WriteString("\n")
-		b.WriteString(m.engineTable(g.Engines))
+		b.WriteString(m.engineTable(g))
 	}
 	if len(g.Tiles) > 0 {
 		b.WriteString("\n")
@@ -787,16 +787,40 @@ var engineColumns = []column{
 	{"usage", 9, false},
 }
 
-func (m Model) engineTable(engines []GPUEngine) string {
-	rows := make([][]string, 0, len(engines))
-	for _, e := range engines {
-		rows = append(rows, []string{
-			sanitize(e.Name, engineColumns[0].width),
-			m.thresholdPercent("gpu.utilizationPercent", e.Usage),
-		})
+func wddmEngineClass(name string) string {
+	kind, _, _ := strings.Cut(name, "-")
+	switch kind {
+	case "3D":
+		return "render"
+	case "Compute":
+		return "compute"
+	case "Copy":
+		return "copy"
+	case "VideoDecode", "VideoEncode":
+		return "video"
+	case "VideoProcessing":
+		return "video-enhance"
+	default:
+		return "—"
+	}
+}
+
+func (m Model) engineTable(gpu GPU) string {
+	columns := engineColumns
+	if gpu.Driver == "WDDM" {
+		columns = []column{{"class", 13, true}, {"engine", 20, true}, {"usage", 9, false}}
+	}
+	rows := make([][]string, 0, len(gpu.Engines))
+	for _, engine := range gpu.Engines {
+		usage := m.thresholdPercent("gpu.utilizationPercent", engine.Usage)
+		if gpu.Driver == "WDDM" {
+			rows = append(rows, []string{wddmEngineClass(engine.Name), sanitize(engine.Name, columns[1].width), usage})
+		} else {
+			rows = append(rows, []string{sanitize(engine.Name, columns[0].width), usage})
+		}
 	}
 
-	return responsiveTable(engineColumns, rows, m.panelWidth())
+	return responsiveTable(columns, rows, m.panelWidth())
 }
 
 var tileColumns = []column{
@@ -864,6 +888,13 @@ func (m Model) npuSection() string {
 	}
 	if npu.PowerState.OK {
 		b.WriteString(field("power state", npuPowerState(npu.PowerState)))
+	} else if npu.PnPPowerState.OK {
+		state := "unknown"
+		switch npu.PnPPowerState.Value {
+		case 0, 1, 2, 3:
+			state = fmt.Sprintf("D%.0f", npu.PnPPowerState.Value)
+		}
+		b.WriteString(field("power state", state))
 	}
 
 	return b.String()

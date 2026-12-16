@@ -109,7 +109,11 @@ function Open-IntelAdapter($Class, $DeviceId) {
     $address = ($devices[0] | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_Address).Data
     if ($null -eq $bus -or $null -eq $address) { return }
     if (!('WddmAdapter' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'WddmAdapter.cs') }
-    [WddmAdapter]::Open($bus, ($address -shr 16), ($address -band 65535))
+    $adapter = [WddmAdapter]::Open($bus, ($address -shr 16), ($address -band 65535))
+    if ($adapter) {
+        $adapter | Add-Member -NotePropertyName InstanceId -NotePropertyValue $devices[0].InstanceId
+        return $adapter
+    }
 }
 
 function Open-IntelNpu {
@@ -226,6 +230,8 @@ function Get-PmtMetrics($Sensor, $Previous, $HasNpu, $GpuTags) {
     if ($HasNpu) {
         $temperature = $Sensor.NpuTemperatureC()
         if ($temperature -gt 0 -and $temperature -lt 127) { $fields += "temperature_c=${temperature}i" }
+        try { $fields += "tile_config=$($Sensor.NpuTileConfigRaw())i" }
+        catch { [Console]::Error.WriteLine("NPU tile config: $_") }
     }
     $sample = @{
         Time = [Diagnostics.Stopwatch]::GetTimestamp()
@@ -255,9 +261,22 @@ function Get-PmtMetrics($Sensor, $Previous, $HasNpu, $GpuTags) {
     if ($fields.Count) { 'npu ' + ($fields -join ',') }
 }
 
+function Get-NpuPowerState($InstanceId) {
+    $data = (Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName DEVPKEY_Device_PowerData -ErrorAction Stop).Data
+    if ($data.Length -lt 8 -or [BitConverter]::ToUInt32($data, 0) -ne $data.Length) { return }
+    $state = [BitConverter]::ToUInt32($data, 4)
+    if ($state -ge 1 -and $state -le 4) { return ($state - 1) }
+}
+
 function Get-NpuMetrics($Adapter, $Previous, $HasPmt, $Limits) {
     $fields = @()
     if ($Limits.MaxTiles -gt 0) { $fields += "max_tiles=$($Limits.MaxTiles)i" }
+    if ($Adapter.InstanceId) {
+        try {
+            $state = Get-NpuPowerState $Adapter.InstanceId
+            if ($null -ne $state) { $fields += "pnp_power_state=${state}i" }
+        } catch { [Console]::Error.WriteLine("NPU power state: $_") }
+    }
     $running = $Adapter.NodeRunningTime(0)
     $now = [Diagnostics.Stopwatch]::GetTimestamp()
     if ($null -ne $running -and $null -ne $Previous.Running -and $running -ge $Previous.Running -and $now -gt $Previous.Time) {

@@ -331,6 +331,7 @@ type NPU struct {
 	MaxTiles      Reading
 	MemoryMiB     Reading
 	PowerState    Reading
+	PnPPowerState Reading
 
 	// MaxFrequencyMHz is the ceiling the driver reports, which is what
 	// makes the current frequency mean anything.
@@ -924,6 +925,7 @@ func buildNPU(idx *Index) NPU {
 		MaxTiles:      statedLimit(idx.Value("npu_max_tiles", nil)),
 		MemoryMiB:     npuMemory(idx),
 		PowerState:    idx.Value("npu_power_state", nil),
+		PnPPowerState: idx.Value("npu_pnp_power_state", nil),
 		// A ceiling of zero would be as meaningless here as it is for the
 		// CPU, so the same guard applies.
 		MaxFrequencyMHz: statedLimit(scaleReading(idx.Value("npu_frequency_max_hz", nil), 1e6)),

@@ -71,6 +71,7 @@ public sealed class PtlTelemetry : IDisposable {
     }
 
     public int NpuTemperatureC() { return (sbyte)Container(15)[4]; }
+    public byte NpuTileConfigRaw() { return Container(3)[2]; }
     public int GpuTemperatureC() { return (sbyte)Container(15)[7]; }
     public int[] CoreMaximaC() {
         var cores = Container(16);

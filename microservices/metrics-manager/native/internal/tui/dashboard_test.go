@@ -200,6 +200,47 @@ npu_temperature_c 26
 	}
 }
 
+func TestWDDMEngineClasses(t *testing.T) {
+	const sample = `gpu_engine_usage_usage{driver="WDDM",gpu_id="0",engine="Compute-5"} 0
+gpu_engine_usage_usage{driver="WDDM",gpu_id="0",engine="Copy-2"} 11
+gpu_engine_usage_usage{driver="WDDM",gpu_id="0",engine="Copy-7"} 22
+gpu_engine_usage_usage{driver="WDDM",gpu_id="0",engine="VideoProcessing-3"} 3
+gpu_engine_usage_usage{driver="WDDM",gpu_id="0",engine="3D-0"} 4
+gpu_engine_usage_usage{driver="WDDM",gpu_id="0",engine="VideoDecode-1"} 5
+gpu_engine_usage_usage{driver="WDDM",gpu_id="0",engine="Neural-13"} 6
+`
+	view := strings.Join(strings.Fields(renderFixture(t, sample)), " ")
+	for _, row := range []string{"class engine usage", "compute Compute-5 0.0%", "copy Copy-2 11.0%",
+		"copy Copy-7 22.0%", "video-enhance VideoProcessing-3 3.0%", "render 3D-0 4.0%",
+		"video VideoDecode-1 5.0%", "— Neural-13 6.0%"} {
+		wantContains(t, view, row)
+	}
+	linux := strings.Join(strings.Fields(renderFixture(t, acceleratorExposition)), " ")
+	if strings.Contains(linux, "class engine usage") {
+		t.Fatal("unexpected WDDM class column on Linux")
+	}
+}
+
+func TestNPUTileAndPowerState(t *testing.T) {
+	const sample = "npu_utilization 0\nnpu_max_tiles 3\n"
+	for _, test := range []struct{ fields, tile, state string }{
+		{"npu_tile_config 0\nnpu_pnp_power_state 3\n", "0", "D3"},
+		{"npu_tile_config 3\nnpu_pnp_power_state 0\n", "3", "D0"},
+		{"npu_tile_config 2\nnpu_power_state 3\n", "2", "D3hot"},
+		{"npu_tile_config 2\nnpu_power_state 4\n", "2", "D3cold"},
+	} {
+		view := strings.Join(strings.Fields(renderFixture(t, sample+test.fields)), " ")
+		wantContains(t, view, "tile config "+test.tile)
+		wantContains(t, view, "power state "+test.state+" ")
+		if strings.Contains(view, "max tiles") {
+			t.Fatal("tile limit must not replace a reported configuration")
+		}
+	}
+	if strings.Contains(renderFixture(t, sample), "power state") {
+		t.Fatal("missing power state must not become D0")
+	}
+}
+
 func TestWindowsPmtReadings(t *testing.T) {
 	const sample = `cpu_core_temperature_max_c 38
 powerstat_package_current_power_consumption_watts 18.06

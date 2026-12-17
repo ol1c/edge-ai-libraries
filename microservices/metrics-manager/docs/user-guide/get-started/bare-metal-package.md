@@ -58,7 +58,10 @@ the dashboard to close it, or `Ctrl+C` in the collector terminal to stop samplin
 
 First use requires internet access, `curl.exe` and `tar.exe`. The launcher
 verifies the Windows archives before extraction and caches the tools in
-`%LOCALAPPDATA%\MM-prototype`. Only building the dashboard requires Go.
+`%LOCALAPPDATA%\MM-prototype`. It builds the Windows collector and dashboard
+with Go on first use. Telegraf runs `mm-plugin-windows.exe` directly through
+`inputs.execd`. After changing collector sources, stop Telegraf and run
+`.\native\start-windows.ps1 -Rebuild` without `-Tui`.
 Hardware readings depend on the installed drivers. The package build and
 systemd instructions below apply to Linux only.
 

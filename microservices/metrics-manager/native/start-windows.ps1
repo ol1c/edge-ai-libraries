@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (($Rebuild -or $Once) -and !$Tui) { throw 'Use -Tui with -Rebuild or -Once.' }
+if ($Once -and !$Tui) { throw 'Use -Tui with -Once.' }
 if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
     throw 'Run this script in x64 PowerShell on Windows.'
 }
@@ -32,19 +32,24 @@ function Install-Archive($Url, $Sha256, $Destination, $Member) {
     }
 }
 
-if ($Tui) {
-    $client = Join-Path $app 'mm-tui.exe'
-    if ($Rebuild -or !(Test-Path -LiteralPath $client -PathType Leaf)) {
+function Build-Program($Name) {
+    $binary = Join-Path $app "$Name.exe"
+    if ($Rebuild -or !(Test-Path -LiteralPath $binary -PathType Leaf)) {
         $tools = Join-Path $app 'tools\go1.27.5'
         $go = Join-Path $tools 'go\bin\go.exe'
         if (!(Test-Path -LiteralPath $go -PathType Leaf)) {
             Install-Archive 'https://go.dev/dl/go1.27.5.windows-amd64.zip' `
                 'd32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847' $tools 'go'
         }
-        Write-Host 'Building mm-tui...'
-        & $go build -C $PSScriptRoot -mod=readonly -o $client ./cmd/mm-tui
-        if ($LASTEXITCODE -ne 0) { throw 'mm-tui build failed.' }
+        Write-Host "Building $Name..."
+        & $go build -C $PSScriptRoot -mod=readonly -o $binary "./cmd/$Name"
+        if ($LASTEXITCODE -ne 0) { throw "$Name build failed." }
     }
+    return $binary
+}
+
+if ($Tui) {
+    $client = Build-Program 'mm-tui'
     $options = @()
     if ($Once) { $options = @('-once', '-width', '120') }
     & $client @options
@@ -56,9 +61,8 @@ $listener = Get-NetTCPConnection -State Listen -LocalPort 9273 -ErrorAction Sile
 if ($listener) {
     throw "Port 9273 is in use (PID $($listener.OwningProcess)). If Metrics Manager is running, use -Tui."
 }
-foreach ($file in 'telegraf-windows.conf', 'collect-hardware.ps1', 'WddmAdapter.cs', 'PtlTelemetry.cs') {
-    if (!(Test-Path -LiteralPath (Join-Path $windows $file) -PathType Leaf)) { throw "Missing $windows\$file" }
-}
+$config = Join-Path $windows 'telegraf-windows.conf'
+if (!(Test-Path -LiteralPath $config -PathType Leaf)) { throw "Missing $config" }
 $versions = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\versions.env')
 $version = [string](($versions -match '^TELEGRAF_VERSION=') -replace '^TELEGRAF_VERSION=', '')
 if ($version -ne '1.40.3') { throw 'Update the Windows Telegraf archive checksum for the new version.' }
@@ -68,13 +72,13 @@ if (!(Test-Path -LiteralPath $telegraf -PathType Leaf)) {
         '273867d9bb070625b8fc8627f3189899b1221c2c6540dd98f6e526108a89c9c3' $app "telegraf-$version/telegraf.exe"
 }
 
-$previousScript = $env:MM_HARDWARE_SCRIPT
+$previousPlugin = $env:MM_WINDOWS_PLUGIN
 try {
-    $env:MM_HARDWARE_SCRIPT = Join-Path $windows 'collect-hardware.ps1'
+    $env:MM_WINDOWS_PLUGIN = Build-Program 'mm-plugin-windows'
     Write-Host 'Metrics: http://127.0.0.1:9273/metrics | Ctrl+C to stop'
     Write-Host "Dashboard in another terminal: & '$PSCommandPath' -Tui"
-    & $telegraf --config (Join-Path $windows 'telegraf-windows.conf')
+    & $telegraf --config $config
     if ($LASTEXITCODE -ne 0) { throw "Telegraf exited with code $LASTEXITCODE." }
 } finally {
-    $env:MM_HARDWARE_SCRIPT = $previousScript
+    $env:MM_WINDOWS_PLUGIN = $previousPlugin
 }

@@ -2,6 +2,7 @@ package winmetrics
 
 import (
 	"encoding/binary"
+	"fmt"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -23,14 +24,31 @@ type cpuState struct {
 	previous map[string]cpuTimes
 }
 
-func coreClasses() map[string]string {
+var platformTags = readPlatformTags()
+
+func readPlatformTags() []lineproto.Tag {
+	version := windows.RtlGetVersion()
+	tags := []lineproto.Tag{tag("arch", runtime.GOARCH), tag("kernel", fmt.Sprintf("NT %d.%d.%d", version.MajorVersion, version.MinorVersion, version.BuildNumber))}
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `HARDWARE\DESCRIPTION\System\CentralProcessor\0`, registry.QUERY_VALUE)
 	if err != nil {
-		return nil
+		return tags
 	}
 	defer key.Close()
 	model, _, err := key.GetStringValue("ProcessorNameString")
-	if err != nil || !regexp.MustCompile(`Intel.*Core.*Ultra 7 356H\b`).MatchString(model) {
+	if model = strings.Join(strings.Fields(model), " "); err == nil && model != "" {
+		tags = append(tags, tag("model", model))
+	}
+	return tags
+}
+
+func coreClasses() map[string]string {
+	var model string
+	for _, label := range platformTags {
+		if label.Key == "model" {
+			model = label.Value
+		}
+	}
+	if !regexp.MustCompile(`Intel.*Core.*Ultra 7 356H\b`).MatchString(model) {
 		return nil
 	}
 	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetSystemCpuSetInformation")
@@ -117,7 +135,7 @@ type cpuRow struct {
 }
 
 func (state *cpuState) collect(points *batch) {
-	points.add("platform", nil, lineproto.IntField("logical_cpus", int64(runtime.NumCPU())))
+	points.add("platform", platformTags, lineproto.IntField("logical_cpus", int64(runtime.NumCPU())))
 	rows := query[cpuRow]("Win32_PerfRawData_Counters_ProcessorInformation", "")
 	times := make(map[string]cpuTimes)
 	counts := make(map[string]int)

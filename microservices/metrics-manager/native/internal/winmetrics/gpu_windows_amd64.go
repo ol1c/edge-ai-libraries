@@ -4,20 +4,21 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/open-edge-platform/edge-ai-libraries/microservices/metrics-manager/native/internal/lineproto"
 )
 
 type gpuState struct {
 	*adapter
-	sysman  *sysman
-	nodes   map[uint32]string
-	clients map[string]clientTime
-	meter   energyMeter
-	shared  uint64
+	sysman    *sysman
+	nodes     map[uint32]string
+	clients   map[string]clientTime
+	shared    uint64
+	dedicated uint64
+	maxFanRPM uint32
 }
 
-type energyMeter struct{ Energy, Time uint64 }
 type clientTime struct {
 	activity
 	start uint64
@@ -38,9 +39,16 @@ func openGPU() *gpuState {
 	if device == nil {
 		return nil
 	}
+	dedicated, shared := device.memoryLimits()
+	var caps [10]uint32
+	var maxFanRPM uint32
+	if device.read(63, unsafe.Pointer(&caps), uint32(unsafe.Sizeof(caps))) {
+		maxFanRPM = caps[6]
+	}
 	return &gpuState{
-		adapter: device, sysman: openSysman(device.address),
-		nodes: make(map[uint32]string), shared: device.sharedMemoryLimit(),
+		maxFanRPM: maxFanRPM,
+		adapter:   device, sysman: openSysman(device.address),
+		nodes: make(map[uint32]string), shared: shared, dedicated: dedicated,
 	}
 }
 
@@ -58,11 +66,24 @@ func clientID(name, prefix string) (uint32, string, bool) {
 
 var engineName = regexp.MustCompile(`^_eng_(\d+)_engtype_([a-zA-Z0-9]*)$`)
 
-func (gpu *gpuState) collectClients(points *batch, processes map[uint32]process) {
+func (gpu *gpuState) collectClients(points *batch, processes *processState) {
 	filter := "WHERE Name LIKE '%" + gpu.prefix
+	fields := gpu.sampleEngines(points, processes.processes, query[engineRow](counterPrefix+"GPUEngine", filter+"_eng_%'"))
+	gpu.collectClientMemory(fields)
+	for pid, values := range fields {
+		if proc, ok := processes.processes[pid]; ok {
+			if cpu, valid := processes.cpu[pid]; valid {
+				values = append(values, number("cpu", cpu))
+			}
+			points.add("gpu_client", append(gpuTags, tag("pid", strconv.Itoa(int(pid))), tag("comm", proc.Name)), values...)
+		}
+	}
+}
+
+func (gpu *gpuState) sampleEngines(points *batch, processes map[uint32]process, rows []engineRow) map[uint32][]lineproto.Field {
 	current := make(map[string]clientTime)
 	busiest := make(map[uint32]float64)
-	for _, row := range query[engineRow](counterPrefix+"GPUEngine", filter+"_eng_%'") {
+	for _, row := range rows {
 		pid, suffix, ok := clientID(row.Name, gpu.prefix)
 		if !ok {
 			continue
@@ -92,6 +113,8 @@ func (gpu *gpuState) collectClients(points *batch, processes map[uint32]process)
 		}
 		if percent, ok := sample.percent(last.activity); ok {
 			busiest[pid] = max(busiest[pid], percent)
+			tags := append(gpuTags, tag("pid", strconv.Itoa(int(pid))), tag("comm", proc.Name), tag("engine", gpu.nodes[uint32(id)]))
+			points.add("gpu_client_node", tags, number("usage_percent", percent))
 		}
 	}
 	gpu.clients = current
@@ -99,31 +122,32 @@ func (gpu *gpuState) collectClients(points *batch, processes map[uint32]process)
 	for pid, usage := range busiest {
 		fields[pid] = []lineproto.Field{number("engine_busiest", usage)}
 	}
-	gpu.collectClientMemory(fields)
-	for pid, values := range fields {
-		if proc, ok := processes[pid]; ok {
-			points.add("gpu_client", append(gpuTags, tag("pid", strconv.Itoa(int(pid))), tag("comm", proc.Name)), values...)
+	return fields
+}
+
+func (gpu *gpuState) collectFans(points *batch) {
+	if gpu.sysman != nil && len(gpu.sysman.fans) > 0 {
+		for index, fan := range gpu.sysman.fans {
+			var rpm int32
+			if success(loader.NewProc("zesFanGetState"), fan, 0, uintptr(unsafe.Pointer(&rpm))) && rpm >= 0 {
+				points.add("gpu_fan", append(gpuTags, tag("fan", strconv.Itoa(index))), number("speed_hz", float64(rpm)/60))
+			}
 		}
+		return
+	}
+	var perf [16]uint32
+	if gpu.maxFanRPM > 0 && gpu.read(62, unsafe.Pointer(&perf), uint32(unsafe.Sizeof(perf))) && perf[12] <= gpu.maxFanRPM {
+		points.add("gpu_fan", append(gpuTags, tag("fan", "adapter")), number("speed_hz", float64(perf[12])/60))
 	}
 }
 
-func (gpu *gpuState) collect(points *batch, processes map[uint32]process) {
+func (gpu *gpuState) collect(points *batch, processes *processState) {
+	gpu.collectFans(points)
 	*points = append(*points, gpu.sysman.points()...)
 	gpu.collectClients(points, processes)
 	for id, name := range gpu.nodes {
 		if percent, ok := gpu.nodeUsage(id); ok {
 			points.add("gpu_engine_usage", append(gpuTags, tag("engine", name)), number("usage", percent))
 		}
-	}
-	meters := query[energyMeter]("Win32_PerfRawData_PowerMeterCounter_EnergyMeter", "WHERE Name='RAPL_Package0_PP1'")
-	if len(meters) != 1 {
-		gpu.meter = energyMeter{}
-		return
-	}
-	last, now := gpu.meter, meters[0]
-	gpu.meter = now
-	if last.Time > 0 && now.Time > last.Time && now.Energy >= last.Energy {
-		watts := float64(now.Energy-last.Energy) * 3.6e-6 / float64(now.Time-last.Time)
-		points.add("gpu_power", append(gpuTags, tag("type", "gpu_cur_power")), lineproto.FixedFloatField("power_w", watts, 4))
 	}
 }

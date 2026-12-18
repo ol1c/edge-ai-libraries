@@ -50,6 +50,7 @@ func (now activity) percent(last activity) (float64, bool) {
 }
 
 type sysman struct {
+	fans           []uintptr
 	groups         map[string]uintptr
 	previous       map[string]activity
 	clock          uintptr
@@ -78,6 +79,7 @@ func openSysman(address pciAddress) *sysman {
 
 func sysmanDevice(device uintptr) *sysman {
 	result := &sysman{groups: make(map[string]uintptr), previous: make(map[string]activity)}
+	result.fans = handles("zesDeviceEnumFans", device)
 	names := map[uint32]string{0: "all", 1: "compute", 2: "media", 3: "copy", 12: "render"}
 	for _, group := range handles("zesDeviceEnumEngineGroups", device) {
 		props := struct {
@@ -105,6 +107,19 @@ func sysmanDevice(device uintptr) *sysman {
 
 var gpuTags = []lineproto.Tag{{Key: "gpu_id", Value: "0"}, {Key: "driver", Value: "WDDM"}}
 
+func throttlePoint(flags uint32) lineproto.Point {
+	reasons := [...]string{"average_power", "burst_power", "current_limit", "thermal_limit", "psu_alert", "sw_range", "hw_range", "voltage", "thermal", "power"}
+	status := int64(0)
+	if flags != 0 {
+		status = 1
+	}
+	fields := []lineproto.Field{lineproto.IntField("status", status)}
+	for bit, reason := range reasons {
+		fields = append(fields, lineproto.IntField(reason, int64((flags>>bit)&1)))
+	}
+	return lineproto.Point{Measurement: "gpu_throttle", Tags: append(gpuTags, tag("tile", "gt0")), Fields: fields}
+}
+
 func (device *sysman) points() []lineproto.Point {
 	if device == nil {
 		return nil
@@ -128,10 +143,12 @@ func (device *sysman) points() []lineproto.Point {
 	state := struct {
 		kind, next                                 uintptr
 		voltage, requested, tdp, efficient, actual float64
-		flags                                      uint64
+		flags                                      uint32
 	}{kind: 0x1b}
 	if !success(loader.NewProc("zesFrequencyGetState"), device.clock, uintptr(unsafe.Pointer(&state))) {
 		state.actual, state.requested = 0, 0
+	} else {
+		points = append(points, throttlePoint(state.flags))
 	}
 	var fields []lineproto.Field
 	for name, value := range map[string]float64{"min_freq_hz": device.minMHz, "max_freq_hz": device.maxMHz, "act_freq_hz": state.actual, "cur_freq_hz": state.requested} {

@@ -36,6 +36,8 @@ type Collector struct {
 	cpu    cpuState
 	proc   processState
 	acpi   acpiState
+	rapl   raplState
+	membw  membwState
 	gpu    *gpuState
 	npu    *npuState
 	sensor *pmt
@@ -63,14 +65,16 @@ func (collector *Collector) Collect() []lineproto.Point {
 	collector.cpu.collect(&points)
 	collector.acpi.collect(&points)
 	gpu, npu := collector.gpu, collector.npu
+	collector.rapl.collect(&points, gpu != nil)
 	if collector.sensor != nil {
+		collector.membw.collect(&points, collector.sensor)
 		collector.sensor.collect(&points, gpu != nil, npu != nil)
 	}
 	if npu != nil {
 		npu.collect(&points, collector.sensor != nil)
 	}
 	if gpu != nil {
-		gpu.collect(&points, collector.proc.processes)
+		gpu.collect(&points, &collector.proc)
 	}
 	if gpu != nil || npu != nil {
 		collector.collectMemory(&points, query[memoryRow](counterPrefix+"GPUAdapterMemory", ""))

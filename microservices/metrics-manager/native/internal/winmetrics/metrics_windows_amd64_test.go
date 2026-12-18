@@ -1,11 +1,79 @@
 package winmetrics
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
+
+func TestMemoryBandwidth(t *testing.T) {
+	var state membwState
+	var points batch
+	start := time.Now()
+	state.sample(&points, start, 1<<40, 100)
+	state.sample(&points, start, 1<<40, 100)
+	state.sample(&points, start.Add(2*time.Second), 1<<40+10, 104)
+	if len(points) != 1 {
+		t.Fatal(points)
+	}
+	data, err := points[0].Append(nil)
+	if err != nil || string(data) != "memory_bandwidth read_bytes_per_second=160,write_bytes_per_second=64,total_bytes_per_second=224\n" {
+		t.Fatal(string(data), err)
+	}
+	points = nil
+	state.sample(&points, start.Add(3*time.Second), 0, 105)
+	state.sample(&points, start.Add(4*time.Second), 0, 0)
+	if len(points) != 0 {
+		t.Fatal("counter reset emitted a rate")
+	}
+	state.sample(&points, start.Add(5*time.Second), 0, 0)
+	if len(points) != 1 {
+		t.Fatal("missing idle sample")
+	}
+}
+
+func TestRAPLSamples(t *testing.T) {
+	var state raplState
+	var points batch
+	rows := []energyMeter{{"RAPL_Package0_DRAM", 10, 100}, {"RAPL_Package0_PP1", 10, 100}, {"_Total", 10, 100}}
+	state.sample(&points, rows, true)
+	if len(points) != 0 {
+		t.Fatal("unexpected initial power")
+	}
+	for index := range rows {
+		rows[index].Time += 360
+	}
+	rows[0].Energy += 100000000
+	state.sample(&points, rows, true)
+	want := []string{"domain=dram power_w=1.0000", "current_dram_power_consumption_watts=1.0000", "domain=pp1 power_w=0.0000", "type=gpu_cur_power power_w=0.0000"}
+	if len(points) != len(want) {
+		t.Fatal(points)
+	}
+	for index, point := range points {
+		data, err := point.Append(nil)
+		if err != nil || !strings.Contains(string(data), want[index]) {
+			t.Fatal(string(data), err)
+		}
+	}
+	points = nil
+	rows[0].Energy = 0
+	rows[0].Time++
+	rows[1].Time++
+	state.sample(&points, rows, false)
+	if len(points) != 1 || points[0].Tags[0].Value != "pp1" {
+		t.Fatal(points)
+	}
+	points = nil
+	state.sample(&points, nil, false)
+	rows[1].Time++
+	state.sample(&points, rows, false)
+	if len(points) != 0 {
+		t.Fatal("missing samples must invalidate the baseline")
+	}
+}
 
 func TestAdapterMemory(t *testing.T) {
 	collector := Collector{
@@ -22,6 +90,44 @@ func TestAdapterMemory(t *testing.T) {
 		if data, err := point.Append(nil); err != nil || string(data) != want[index] {
 			t.Fatalf("memory point %d: %q, %v", index, data, err)
 		}
+	}
+}
+
+func TestGPUThrottle(t *testing.T) {
+	for flags, expected := range map[uint32]string{0: "status=0i", 9: "status=1i,average_power=1i,burst_power=0i,current_limit=0i,thermal_limit=1i", 512: "power=1i"} {
+		point := throttlePoint(flags)
+		data, err := point.Append(nil)
+		if err != nil || !strings.Contains(string(data), expected) {
+			t.Fatal(string(data), err)
+		}
+	}
+}
+
+func TestClientEngines(t *testing.T) {
+	gpu := gpuState{adapter: &adapter{prefix: "GPU"}, nodes: make(map[uint32]string)}
+	processes := map[uint32]process{7: {Name: "task", ElapsedTime: 10}}
+	rows := []engineRow{{"pid_7_GPU_eng_1_engtype_Copy", 0, 100}, {"pid_7_GPU_eng_2_engtype_Copy", 0, 100}}
+	var points batch
+	gpu.sampleEngines(&points, processes, rows)
+	rows[0].RunningTime, rows[1].RunningTime = 30, 80
+	rows[0].Timestamp_Sys100NS, rows[1].Timestamp_Sys100NS = 200, 200
+	fields := gpu.sampleEngines(&points, processes, rows)
+	points.add("gpu_client", nil, fields[7]...)
+	if len(points) != 3 {
+		t.Fatal(points)
+	}
+	for index, expected := range []string{"engine=Copy-1 usage_percent=30.000", "engine=Copy-2 usage_percent=80.000", "engine_busiest=80.000"} {
+		data, err := points[index].Append(nil)
+		if err != nil || !strings.Contains(string(data), expected) {
+			t.Fatal(string(data), err)
+		}
+	}
+}
+
+func TestProcessOwner(t *testing.T) {
+	tags := ownerTags(uint32(os.Getpid()))
+	if len(tags) != 2 || tags[0].Key != "uid" || !strings.HasPrefix(tags[0].Value, "S-1-") || tags[1].Key != "user" || tags[1].Value == "" {
+		t.Fatal("expected SID and user for current process")
 	}
 }
 
@@ -43,7 +149,7 @@ func TestProcessSamples(t *testing.T) {
 		t.Fatal(points)
 	}
 	data, _ := points[0].Append(nil)
-	if !strings.Contains(string(data), "cpu_percent=200.000") {
+	if state.cpu[12] != 200 || !strings.Contains(string(data), "cpu_percent=200.000") {
 		t.Fatal(string(data))
 	}
 }

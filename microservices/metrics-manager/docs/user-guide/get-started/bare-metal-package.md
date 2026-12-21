@@ -40,31 +40,6 @@ Additional inputs and the RAPL collector require manual activation: see
 [RAPL platform power](#enable-rapl-package-and-platform-power). Each has its own commands and
 verification step below.
 
-### Windows x64 console preview
-
-On Windows, run the collector from the repository root in x64 PowerShell 5.1
-or later. This starts a foreground process, not a Windows service. It does
-not require Docker, WSL or the Debian package.
-
-```powershell
-cd microservices/metrics-manager
-.\native\start-windows.ps1
-```
-
-Keep that terminal open. In a second terminal in `microservices/metrics-manager`,
-run `.\native\start-windows.ps1 -Tui`. Add `-Once` for a single frame or
-`-Rebuild` to rebuild the dashboard after updating the source. Press `q` in
-the dashboard to close it, or `Ctrl+C` in the collector terminal to stop sampling.
-
-First use requires internet access, `curl.exe` and `tar.exe`. The launcher
-verifies the Windows archives before extraction and caches the tools in
-`%LOCALAPPDATA%\MM-prototype`. It builds the Windows collector and dashboard
-with Go on first use. Telegraf runs `mm-plugin-windows.exe` directly through
-`inputs.execd`. After changing collector sources, stop Telegraf and run
-`.\native\start-windows.ps1 -Rebuild` without `-Tui`.
-Hardware readings depend on the installed drivers. The package build and
-systemd instructions below apply to Linux only.
-
 ## Building the package
 
 You need Docker and about 2 GB of free disk. You do **not** need a Go or Rust

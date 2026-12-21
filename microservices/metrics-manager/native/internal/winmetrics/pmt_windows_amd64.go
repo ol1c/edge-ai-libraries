@@ -78,7 +78,6 @@ func (sensor *pmt) container(index uint32) ([8]byte, bool) {
 }
 
 func (sensor *pmt) collect(points *batch, gpu, npu bool) {
-	sensor.collectCoreTemperature(points)
 	if temps, valid := sensor.container(15); valid {
 		if gpu {
 			collectGPUTemperature(points, temps)

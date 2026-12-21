@@ -135,6 +135,23 @@ powerstat_core_cpu_temperature_celsius{cpu_id="1"} 51
 	}
 }
 
+func TestWindowsDiagnosticsPanel(t *testing.T) {
+	if strings.Contains(renderFixture(t, hostExposition), "Windows CPU diagnostics") {
+		t.Fatal("unexpected Windows diagnostics without samples")
+	}
+	dashboard := buildFixture(t, `windows_cpu_diagnostics_busy_percent{cpu_id="0,10"} 13.958
+windows_cpu_diagnostics_dpc_percent{cpu_id="0,2"} 0
+windows_cpu_diagnostics_interrupt_percent{cpu_id="0,2"} 1.536
+`)
+	if len(dashboard.Optional) != 1 || dashboard.Optional[0].Title != "Windows CPU diagnostics" {
+		t.Fatalf("unexpected panels: %+v", dashboard.Optional)
+	}
+	rows := dashboard.Optional[0].TableRows
+	if len(rows) != 2 || strings.Join(rows[0], " ") != "CPU 0,2 - 1.54% 0.00%" || strings.Join(rows[1], " ") != "CPU 0,10 13.96% - -" {
+		t.Fatalf("unexpected CPU diagnostics: %v", rows)
+	}
+}
+
 func TestTurbostatPanelRequiresSamples(t *testing.T) {
 	baseline := renderFixture(t, hostExposition)
 	if strings.Contains(baseline, "Turbostat") {

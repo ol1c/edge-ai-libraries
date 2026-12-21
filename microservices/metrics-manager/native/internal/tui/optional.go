@@ -115,8 +115,41 @@ func buildOptionalPanels(idx *Index, raplDomains []RAPLPower) []OptionalPanel {
 	}
 
 	appendPanel(buildTurbostatPanel(idx))
+	appendPanel(buildWindowsDiagnosticsPanel(idx))
 
 	return panels
+}
+
+func buildWindowsDiagnosticsPanel(idx *Index) OptionalPanel {
+	panel := OptionalPanel{
+		Title: "Windows CPU diagnostics",
+		TableColumns: []column{
+			{title: "CPU", width: 12, left: true},
+			{title: "busy", width: 10},
+			{title: "interrupt", width: 12},
+			{title: "DPC", width: 10},
+		},
+	}
+	rows := make(map[string][]string)
+	var ids []string
+	for index, field := range []string{"busy", "interrupt", "dpc"} {
+		for _, sample := range idx.All("windows_cpu_diagnostics_" + field + "_percent") {
+			id := sample.Labels["cpu_id"]
+			if id == "" || math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) {
+				continue
+			}
+			if rows[id] == nil {
+				ids = append(ids, id)
+				rows[id] = []string{"CPU " + sanitize(id, 20), "-", "-", "-"}
+			}
+			rows[id][index+1] = fmt.Sprintf("%.2f%%", sample.Value)
+		}
+	}
+	sortCPUIds(ids)
+	for _, id := range ids {
+		panel.TableRows = append(panel.TableRows, rows[id])
+	}
+	return panel
 }
 
 func buildTurbostatPanel(idx *Index) OptionalPanel {
@@ -260,8 +293,17 @@ func buildPerCPUPanel(idx *Index) OptionalPanel {
 
 func sortCPUIds(ids []string) {
 	sort.Slice(ids, func(i, j int) bool {
-		a, aErr := strconv.Atoi(ids[i])
-		b, bErr := strconv.Atoi(ids[j])
+		left, right := ids[i], ids[j]
+		leftGroup, leftCPU, grouped := strings.Cut(left, ",")
+		rightGroup, rightCPU, otherGrouped := strings.Cut(right, ",")
+		if grouped && otherGrouped {
+			left, right = leftGroup, rightGroup
+			if leftGroup == rightGroup {
+				left, right = leftCPU, rightCPU
+			}
+		}
+		a, aErr := strconv.Atoi(left)
+		b, bErr := strconv.Atoi(right)
 		if aErr == nil && bErr == nil && a != b {
 			return a < b
 		}

@@ -12,7 +12,11 @@ type acpiState struct {
 	unavailable bool
 }
 
-func (state *acpiState) collect(points *batch) {
+func (state *acpiState) collect(points *batch, enabled bool) {
+	if !enabled {
+		state.unavailable = false
+		return
+	}
 	if state.unavailable {
 		return
 	}

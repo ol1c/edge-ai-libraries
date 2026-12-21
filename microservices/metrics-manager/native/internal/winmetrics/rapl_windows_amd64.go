@@ -15,12 +15,20 @@ type raplState struct {
 	previous map[string]energyMeter
 }
 
-func (state *raplState) collect(points *batch, hasGPU bool) {
-	rows := query[energyMeter]("Win32_PerfRawData_PowerMeterCounter_EnergyMeter", "")
-	state.sample(points, rows, hasGPU)
+func (state *raplState) collect(points *batch, hasGPU, enabled bool) {
+	filter := ""
+	if !enabled {
+		if !hasGPU {
+			state.previous = nil
+			return
+		}
+		filter = "WHERE Name = 'RAPL_Package0_PP1'"
+	}
+	rows := query[energyMeter]("Win32_PerfRawData_PowerMeterCounter_EnergyMeter", filter)
+	state.sample(points, rows, hasGPU, enabled)
 }
 
-func (state *raplState) sample(points *batch, rows []energyMeter, hasGPU bool) {
+func (state *raplState) sample(points *batch, rows []energyMeter, hasGPU, enabled bool) {
 	current := make(map[string]energyMeter, 4)
 	for _, row := range rows {
 		var domain string
@@ -43,11 +51,13 @@ func (state *raplState) sample(points *batch, rows []energyMeter, hasGPU bool) {
 		}
 		watts := float64(row.Energy-last.Energy) * 3.6e-6 / float64(row.Time-last.Time)
 		power := lineproto.FixedFloatField("power_w", watts, 4)
-		points.add("rapl_power", []lineproto.Tag{tag("domain", domain)}, power)
+		if enabled {
+			points.add("rapl_power", []lineproto.Tag{tag("domain", domain)}, power)
+		}
 		if domain == "pp1" && hasGPU {
 			points.add("gpu_power", append(gpuTags, tag("type", "gpu_cur_power")), power)
 		}
-		if domain == "dram" {
+		if enabled && domain == "dram" {
 			points.add("powerstat_package", []lineproto.Tag{tag("package_id", "0")}, lineproto.FixedFloatField("current_dram_power_consumption_watts", watts, 4))
 		}
 	}

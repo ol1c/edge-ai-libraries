@@ -9,6 +9,85 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestProcessorMaxMHz(t *testing.T) {
+	record := make([]byte, 24)
+	record[0], record[1], record[20], record[21] = 4, 22, 0x5c, 0x12
+	data := append(record, 127, 4, 0, 0, 0, 0)
+	if processorMaxMHz(data) != 4700 || processorMaxMHz(data[:21]) != 0 || processorMaxMHz(append(record, data...)) != 0 {
+		t.Fatal("unexpected SMBIOS frequency")
+	}
+}
+
+func TestCPUActiveSamples(t *testing.T) {
+	state := cpuState{xtal: 38400000}
+	start := time.Now()
+	var points batch
+	state.sampleC0(&points, [16]uint64{100, 200}, start)
+	state.sampleC0(&points, [16]uint64{19200100, 1, 76800001}, start.Add(2*time.Second))
+	if len(points) != 14 {
+		t.Fatal(points)
+	}
+	data, err := points[0].Append(nil)
+	if err != nil || !strings.Contains(string(data), "cpu_c0_state_residency_percent=25.000") {
+		t.Fatal(string(data), err)
+	}
+}
+
+func TestCPUIdleSamples(t *testing.T) {
+	var state cpuState
+	var points batch
+	for _, sample := range []idleSample{{c1: 100, stamp: 1000}, {c1: 125, stamp: 1100}, {c1: 1, stamp: 1200}, {c1: 1, stamp: 1200}, {c1: 110, stamp: 1300}} {
+		state.collectC1(&points, []cpuRow{{Name: "0,1", PercentC1Time: sample.c1, Timestamp_Sys100NS: sample.stamp}}, Options{})
+	}
+	if len(points) != 1 {
+		t.Fatal(points)
+	}
+	data, err := points[0].Append(nil)
+	if err != nil || !strings.Contains(string(data), "cpu_c1_state_residency_percent=25.000") {
+		t.Fatal(string(data), err)
+	}
+}
+
+func TestTemperatureWindow(t *testing.T) {
+	var window temperatureWindow
+	window.add([7]byte{0, 127, 255})
+	window.add([7]byte{30, 35, 255})
+	window.add([7]byte{41, 34})
+	if window.count != 2 || window.latest != 41 || window.low != 35 || window.high != 41 || window.sum != 76 {
+		t.Fatal(window)
+	}
+}
+
+func TestCPUOptions(t *testing.T) {
+	for mask := range 8 {
+		options := Options{PowerstatExtra: mask&1 != 0, Interrupts: mask&2 != 0, Turbostat: mask&4 != 0}
+		var state cpuState
+		var points batch
+		state.collectC1(&points, []cpuRow{{Name: "0,1", Timestamp_Sys100NS: 1000}}, Options{})
+		state.collectC1(&points, []cpuRow{{Name: "0,1", Timestamp_Sys100NS: 1100, ProcessorFrequency: 1800, InterruptsPersec: 42, PercentDPCTime: 7}}, options)
+		var data []byte
+		for _, point := range points {
+			data, _ = point.Append(data)
+		}
+		for key, enabled := range map[string]bool{"cpu_c1_state": true, "cpu_frequency_mhz=1800": options.PowerstatExtra, "windows_cpu_interrupts": options.Interrupts, "dpc_percent=7.000": options.Turbostat} {
+			if strings.Contains(string(data), key) != enabled {
+				t.Fatalf("%+v: %s: %s", options, key, data)
+			}
+		}
+	}
+}
+
+func TestRAPLDisabledRetainsGPU(t *testing.T) {
+	var points batch
+	var state raplState
+	for _, stamp := range []uint64{100, 200} {
+		state.sample(&points, []energyMeter{{"RAPL_Package0_PP1", stamp, stamp}, {"RAPL_Package0_DRAM", stamp, stamp}}, true, false)
+	}
+	if len(points) != 1 || points[0].Measurement != "gpu_power" {
+		t.Fatal(points)
+	}
+}
+
 func TestMemoryBandwidth(t *testing.T) {
 	var state membwState
 	var points batch
@@ -39,7 +118,7 @@ func TestRAPLSamples(t *testing.T) {
 	var state raplState
 	var points batch
 	rows := []energyMeter{{"RAPL_Package0_DRAM", 10, 100}, {"RAPL_Package0_PP1", 10, 100}, {"_Total", 10, 100}}
-	state.sample(&points, rows, true)
+	state.sample(&points, rows, true, true)
 	if len(points) != 0 {
 		t.Fatal("unexpected initial power")
 	}
@@ -47,7 +126,7 @@ func TestRAPLSamples(t *testing.T) {
 		rows[index].Time += 360
 	}
 	rows[0].Energy += 100000000
-	state.sample(&points, rows, true)
+	state.sample(&points, rows, true, true)
 	want := []string{"domain=dram power_w=1.0000", "current_dram_power_consumption_watts=1.0000", "domain=pp1 power_w=0.0000", "type=gpu_cur_power power_w=0.0000"}
 	if len(points) != len(want) {
 		t.Fatal(points)
@@ -62,14 +141,14 @@ func TestRAPLSamples(t *testing.T) {
 	rows[0].Energy = 0
 	rows[0].Time++
 	rows[1].Time++
-	state.sample(&points, rows, false)
+	state.sample(&points, rows, false, true)
 	if len(points) != 1 || points[0].Tags[0].Value != "pp1" {
 		t.Fatal(points)
 	}
 	points = nil
-	state.sample(&points, nil, false)
+	state.sample(&points, nil, false, true)
 	rows[1].Time++
-	state.sample(&points, rows, false)
+	state.sample(&points, rows, false, true)
 	if len(points) != 0 {
 		t.Fatal("missing samples must invalidate the baseline")
 	}
@@ -154,11 +233,45 @@ func TestProcessSamples(t *testing.T) {
 	}
 }
 
-func TestLocalHost(t *testing.T) {
-	state := Collector{cpu: cpuState{classes: coreClasses()}}
+func TestACPIDisabled(t *testing.T) {
+	state := acpiState{unavailable: true}
 	var points batch
-	state.cpu.collect(&points)
-	state.acpi.collect(&points)
+	state.collect(&points, false)
+	if state.unavailable || len(points) != 0 {
+		t.Fatal("disabling ACPI should clear the WMI failure without emitting samples")
+	}
+}
+
+func TestACPIOption(t *testing.T) {
+	collector := New()
+	defer collector.Close()
+	for _, enabled := range []bool{false, true, false} {
+		collector.Options.Temperature = enabled
+		zones := 0
+		for _, point := range collector.Collect() {
+			data, err := point.Append(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(string(data), "thermal_zone,") {
+				zones++
+			}
+		}
+		t.Logf("temperature=%t zones=%d", enabled, zones)
+		if enabled && zones == 0 {
+			t.Skip("no active ACPI thermal zones available")
+		}
+		if !enabled && zones != 0 {
+			t.Fatal("ACPI samples emitted while disabled")
+		}
+	}
+}
+
+func TestLocalHost(t *testing.T) {
+	state := Collector{cpu: newCPUState()}
+	var points batch
+	state.cpu.collect(&points, Options{})
+	state.acpi.collect(&points, true)
 	state.proc.collect(&points)
 	t.Log("process count", len(state.proc.processes))
 	for _, point := range points {

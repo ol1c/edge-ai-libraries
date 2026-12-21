@@ -33,21 +33,26 @@ func query[Row any](class, filter string) []Row {
 }
 
 type Collector struct {
-	cpu    cpuState
-	proc   processState
-	acpi   acpiState
-	rapl   raplState
-	membw  membwState
-	gpu    *gpuState
-	npu    *npuState
-	sensor *pmt
+	Options Options
+	cpu     cpuState
+	proc    processState
+	acpi    acpiState
+	rapl    raplState
+	membw   membwState
+	gpu     *gpuState
+	npu     *npuState
+	sensor  *pmt
+	thermal *thermalSampler
 }
 
 func New() *Collector {
-	return &Collector{cpu: cpuState{classes: coreClasses()}, npu: openNPU(), gpu: openGPU(), sensor: openPMT()}
+	return &Collector{cpu: newCPUState(), npu: openNPU(), gpu: openGPU(), sensor: openPMT()}
 }
 
 func (collector *Collector) Close() {
+	if collector.thermal != nil {
+		collector.thermal.stop()
+	}
 	if collector.gpu != nil {
 		collector.gpu.close()
 	}
@@ -62,12 +67,14 @@ func (collector *Collector) Close() {
 func (collector *Collector) Collect() []lineproto.Point {
 	var points batch
 	collector.proc.collect(&points)
-	collector.cpu.collect(&points)
-	collector.acpi.collect(&points)
+	collector.cpu.collect(&points, collector.Options)
+	collector.acpi.collect(&points, collector.Options.Temperature)
 	gpu, npu := collector.gpu, collector.npu
-	collector.rapl.collect(&points, gpu != nil)
+	collector.rapl.collect(&points, gpu != nil, collector.Options.RAPL)
 	if collector.sensor != nil {
+		collector.collectThermal(&points)
 		collector.membw.collect(&points, collector.sensor)
+		collector.cpu.collectPMT(&points, collector.sensor)
 		collector.sensor.collect(&points, gpu != nil, npu != nil)
 	}
 	if npu != nil {

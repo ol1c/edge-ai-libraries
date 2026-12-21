@@ -1,15 +1,18 @@
 package winmetrics
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/open-edge-platform/edge-ai-libraries/microservices/metrics-manager/native/internal/lineproto"
+	"github.com/yusufpapurcu/wmi"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -20,8 +23,65 @@ type core struct {
 }
 type cpuTimes struct{ idle, system, user uint64 }
 type cpuState struct {
-	classes  map[string]string
-	previous map[string]cpuTimes
+	classes   map[string]string
+	previous  map[string]cpuTimes
+	idle      map[string]idleSample
+	nominal   map[string]uint32
+	maxMHz    uint32
+	residency [16]uint64
+	lastC0    time.Time
+	xtal      uint32
+}
+
+func newCPUState() cpuState {
+	state := cpuState{classes: coreClasses()}
+	if len(state.classes) != 16 {
+		return state
+	}
+	var rows [16]struct{ number, maxMHz, currentMHz, limitMHz, maxIdle, idle uint32 }
+	proc := windows.NewLazySystemDLL("powrprof.dll").NewProc("CallNtPowerInformation")
+	if !success(proc, 11, 0, 0, uintptr(unsafe.Pointer(&rows)), unsafe.Sizeof(rows)) {
+		return state
+	}
+	nominal := make(map[string]uint32)
+	for index, row := range rows {
+		class := state.classes["0,"+strconv.Itoa(index)]
+		if row.number != uint32(index) || row.maxMHz == 0 || class == "" || nominal[class] != 0 && nominal[class] != row.maxMHz {
+			return state
+		}
+		nominal[class] = row.maxMHz
+	}
+	state.nominal = nominal
+	var firmware []struct{ SMBiosData []byte }
+	if wmi.QueryNamespace(wmi.CreateQuery(&firmware, "", "MSSmBios_RawSMBiosTables"), &firmware, `root\wmi`) == nil && len(firmware) == 1 {
+		state.maxMHz = processorMaxMHz(firmware[0].SMBiosData)
+	}
+	return state
+}
+
+func processorMaxMHz(data []byte) uint32 {
+	var maximum uint32
+	for len(data) >= 4 {
+		kind, size := data[0], int(data[1])
+		if size < 4 || size > len(data) {
+			return 0
+		}
+		if kind == 127 {
+			return maximum
+		}
+		if kind == 4 {
+			if size < 22 || maximum != 0 {
+				return 0
+			}
+			maximum = uint32(binary.LittleEndian.Uint16(data[20:22]))
+		}
+		end := bytes.Index(data[size:], []byte{0, 0})
+		if end < 0 {
+			return 0
+		}
+		data = data[size+end+2:]
+	}
+	return 0
 }
 
 var platformTags = readPlatformTags()
@@ -131,12 +191,57 @@ func classify(cores []core) map[string]string {
 type cpuRow struct {
 	Name                                                    string
 	ProcessorFrequency                                      uint32
+	InterruptsPersec                                        uint32
+	PercentInterruptTime, PercentDPCTime                    uint64
+	PercentC1Time, Timestamp_Sys100NS                       uint64
 	PercentIdleTime, PercentPrivilegedTime, PercentUserTime uint64
 }
 
-func (state *cpuState) collect(points *batch) {
+type idleSample struct {
+	c1, stamp, irq, dpc, idle uint64
+}
+
+func (state *cpuState) collectC1(points *batch, rows []cpuRow, options Options) {
+	current := make(map[string]idleSample, len(rows))
+	for _, row := range rows {
+		if !strings.Contains(row.Name, ",") || strings.Contains(row.Name, "_Total") || row.Timestamp_Sys100NS == 0 {
+			continue
+		}
+		labels := []lineproto.Tag{tag("cpu_id", row.Name)}
+		if options.PowerstatExtra && row.ProcessorFrequency > 0 {
+			points.add("powerstat_core", labels, lineproto.IntField("cpu_frequency_mhz", int64(row.ProcessorFrequency)))
+		}
+		if options.Interrupts {
+			points.add("windows_cpu_interrupts", labels, lineproto.IntField("total", int64(row.InterruptsPersec)))
+		}
+		last, ok := state.idle[row.Name]
+		current[row.Name] = idleSample{row.PercentC1Time, row.Timestamp_Sys100NS, row.PercentInterruptTime, row.PercentDPCTime, row.PercentIdleTime}
+		if options.Turbostat && ok && row.Timestamp_Sys100NS > last.stamp && row.PercentInterruptTime >= last.irq && row.PercentDPCTime >= last.dpc {
+			elapsed := row.Timestamp_Sys100NS - last.stamp
+			irq, dpc := row.PercentInterruptTime-last.irq, row.PercentDPCTime-last.dpc
+			if irq <= elapsed && dpc <= elapsed && row.PercentIdleTime >= last.idle && row.PercentIdleTime-last.idle <= elapsed {
+				busy := elapsed - (row.PercentIdleTime - last.idle)
+				points.add("windows_cpu_diagnostics", labels, number("busy_percent", 100*float64(busy)/float64(elapsed)), number("interrupt_percent", 100*float64(irq)/float64(elapsed)), number("dpc_percent", 100*float64(dpc)/float64(elapsed)))
+			}
+		}
+		if !ok || row.Timestamp_Sys100NS <= last.stamp || row.PercentC1Time < last.c1 {
+			continue
+		}
+		delta, elapsed := row.PercentC1Time-last.c1, row.Timestamp_Sys100NS-last.stamp
+		if delta <= elapsed {
+			points.add("powerstat_core", []lineproto.Tag{tag("cpu", row.Name), tag("source", "windows")}, number("cpu_c1_state_residency_percent", 100*float64(delta)/float64(elapsed)))
+		}
+	}
+	state.idle = current
+}
+
+func (state *cpuState) collect(points *batch, options Options) {
 	points.add("platform", platformTags, lineproto.IntField("logical_cpus", int64(runtime.NumCPU())))
+	if base := state.nominal["P"]; base > 0 {
+		points.add("powerstat_package", []lineproto.Tag{tag("package_id", "0")}, lineproto.IntField("cpu_base_frequency_mhz", int64(base)))
+	}
 	rows := query[cpuRow]("Win32_PerfRawData_Counters_ProcessorInformation", "")
+	state.collectC1(points, rows, options)
 	times := make(map[string]cpuTimes)
 	counts := make(map[string]int)
 	mhz := make(map[string]uint64)
@@ -175,6 +280,9 @@ func (state *cpuState) collect(points *batch) {
 			continue
 		}
 		fields := []lineproto.Field{lineproto.IntField("cores", int64(count))}
+		if nominal := state.nominal[name]; nominal > 0 {
+			fields = append(fields, lineproto.IntField("nominal_frequency_hz", int64(nominal)*1e6))
+		}
 		if !missing[name] {
 			fields = append(fields, lineproto.FloatField("frequency_avg_hz", float64(mhz[name])*1e6/float64(count)))
 		}
@@ -189,16 +297,66 @@ func (state *cpuState) collect(points *batch) {
 	state.previous = times
 }
 
-func (sensor *pmt) collectCoreTemperature(points *batch) {
-	cores, okC := sensor.container(16)
-	modules, okM := sensor.container(17)
-	var hottest byte
-	for _, temp := range []byte{cores[1], cores[3], cores[5], cores[7], modules[1], modules[3], modules[5]} {
-		if temp < 127 {
-			hottest = max(hottest, temp)
+func (state *cpuState) collectPMT(points *batch, sensor *pmt) {
+	if len(state.classes) != len(state.residency) {
+		return
+	}
+	for half := range 2 {
+		ratios, ok := sensor.container(uint32(22 + half))
+		if !ok {
+			continue
+		}
+		if half == 0 && state.maxMHz > state.nominal["P"] && uint32(max(ratios[0], ratios[1], ratios[2], ratios[3]))*100 == state.maxMHz {
+			points.add("powerstat_package", []lineproto.Tag{tag("package_id", "0"), tag("hybrid", "primary"), tag("active_cores", "1"), tag("source", "smbios_pmt")}, lineproto.IntField("max_turbo_frequency_mhz", int64(state.maxMHz)))
+		}
+		for index, ratio := range ratios {
+			if ratio > 0 && ratio != 255 {
+				points.add("cpu_core", []lineproto.Tag{tag("pmt_core", strconv.Itoa(half*8+index))}, lineproto.IntField("allowed_frequency_hz", int64(ratio)*100000000))
+			}
 		}
 	}
-	if okC && okM && hottest > 0 {
-		points.add("cpu_core_temperature", nil, lineproto.IntField("max_c", int64(hottest)))
+	if state.xtal == 0 {
+		config, ok := sensor.container(0)
+		if !ok {
+			return
+		}
+		state.xtal = [4]uint32{24000000, 19200000, 38400000, 25000000}[config[4]&3]
 	}
+	var counters [16]uint64
+	for index := range counters {
+		data, ok := sensor.container(uint32(164 + index))
+		if !ok {
+			state.lastC0 = time.Time{}
+			return
+		}
+		counters[index] = binary.LittleEndian.Uint64(data[:])
+	}
+	state.sampleC0(points, counters, time.Now())
+}
+
+func (state *cpuState) sampleC0(points *batch, counters [16]uint64, now time.Time) {
+	previous, last := state.residency, state.lastC0
+	state.residency, state.lastC0 = counters, now
+	ticks := now.Sub(last).Seconds() * float64(state.xtal)
+	if last.IsZero() || ticks <= 0 {
+		return
+	}
+	for index, value := range counters {
+		if value < previous[index] {
+			continue
+		}
+		percent := 100 * float64(value-previous[index]) / ticks
+		if percent <= 100 {
+			points.add("powerstat_core", []lineproto.Tag{tag("pmt_core", strconv.Itoa(index)), tag("source", "pmt")}, number("cpu_c0_state_residency_percent", percent))
+		}
+	}
+}
+
+func (sensor *pmt) coreTemperatures() [7]byte {
+	cores, okC := sensor.container(16)
+	modules, okM := sensor.container(17)
+	if !okC || !okM {
+		return [7]byte{}
+	}
+	return [7]byte{cores[1], cores[3], cores[5], cores[7], modules[1], modules[3], modules[5]}
 }

@@ -39,7 +39,7 @@ if (!$PSCmdlet.ShouldProcess(($targets.FullName -join ', '), 'Remove Metrics Man
 foreach ($target in $targets) {
     Remove-Item -LiteralPath $target.FullName -Force -Recurse:$target.PSIsContainer -Confirm:$false
 }
-foreach ($relative in 'telegraf-1.40.3', 'tools\go1.27.5', 'tools', '.') {
+foreach ($relative in 'telegraf-1.40.3', 'tools\go1.27.5', 'tools', 'telegraf.d', '.') {
     $path = Join-Path $app $relative
     if ((Test-Path -LiteralPath $path -PathType Container) -and !(Get-ChildItem -LiteralPath $path -Force)) {
         [IO.Directory]::Delete($path)

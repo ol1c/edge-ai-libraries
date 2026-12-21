@@ -4,8 +4,12 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +103,62 @@ func TestViewShowsPlaceholdersForMissingMeasurements(t *testing.T) {
 
 func TestViewShowsConnectingBeforeFirstSnapshot(t *testing.T) {
 	wantContains(t, testModel(nil).View(), "connecting")
+}
+
+func TestDashboardReconnectsAfterEndpointRestart(t *testing.T) {
+	start := func(address string, count int) *httptest.Server {
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			fmt.Fprintf(writer, "windows_cpu_interrupts_total{cpu_id=\"0,0\"} %d\n", count)
+		}))
+		if address != "" {
+			server.Listener.Close()
+			listener, err := net.Listen("tcp", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.Listener = listener
+		}
+		server.Start()
+		t.Cleanup(server.Close)
+		return server
+	}
+	server := start("", 12345)
+	address := server.Listener.Addr().String()
+	poller, err := source.New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller.Interval = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	model := testModel(nil)
+	stage := 0
+	var first time.Time
+	poller.Run(ctx, func(snapshot source.Snapshot) {
+		model, _ = update(t, model, snapshotMsg(snapshot))
+		switch stage {
+		case 0:
+			wantContains(t, model.View(), "12345")
+			first = model.updatedAt
+			server.Close()
+		case 1:
+			wantContains(t, model.View(), "no contact")
+			if !model.updatedAt.Equal(first) {
+				t.Fatal("failed poll changed last success time")
+			}
+			start(address, 67890)
+		case 2:
+			wantContains(t, model.View(), "67890")
+			if model.err != nil || !model.updatedAt.After(first) || strings.Contains(model.View(), "12345") {
+				t.Fatal("dashboard did not replace stale samples")
+			}
+			cancel()
+		}
+		stage++
+	})
+	if stage != 3 {
+		t.Fatalf("reconnection stopped after %d polls", stage)
+	}
 }
 
 func TestViewShowsLostContact(t *testing.T) {

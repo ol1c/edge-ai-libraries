@@ -5,7 +5,9 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/open-edge-platform/edge-ai-libraries/microservices/metrics-manager/native/internal/lineproto"
 	"golang.org/x/sys/windows"
@@ -18,6 +20,8 @@ type process struct {
 }
 
 type processState struct {
+	buffer    []byte
+	fallback  bool
 	processes map[uint32]process
 	cpu       map[uint32]float64
 	owners    map[uint32][]lineproto.Tag
@@ -49,7 +53,61 @@ func ownerTags(pid uint32) []lineproto.Tag {
 var instanceNumber = regexp.MustCompile(`#\d+$`)
 
 func (state *processState) collect(points *batch) {
-	state.sample(points, query[process]("Win32_PerfRawData_PerfProc_Process", ""))
+	rows := state.snapshot()
+	if rows == nil {
+		rows = query[process]("Win32_PerfRawData_PerfProc_Process", "")
+	}
+	state.sample(points, rows)
+}
+
+func (state *processState) snapshot() []process {
+	if state.fallback {
+		return nil
+	}
+	if len(state.buffer) == 0 {
+		state.buffer = make([]byte, 1<<20)
+	}
+	var used uint32
+	for {
+		err := windows.NtQuerySystemInformation(windows.SystemProcessInformation, unsafe.Pointer(&state.buffer[0]), uint32(len(state.buffer)), &used)
+		if err == nil {
+			break
+		}
+		if err != windows.STATUS_INFO_LENGTH_MISMATCH || used <= uint32(len(state.buffer)) || used > 64<<20 {
+			state.fallback = true
+			return nil
+		}
+		state.buffer = make([]byte, used+used/4)
+	}
+	if used > uint32(len(state.buffer)) {
+		return nil
+	}
+	stamp := uint64(time.Now().UnixNano() / 100)
+	rows := make([]process, 0, len(state.processes))
+	const header = int(unsafe.Sizeof(windows.SYSTEM_PROCESS_INFORMATION{}))
+	for data := state.buffer[:used]; len(data) >= header; {
+		entry := (*windows.SYSTEM_PROCESS_INFORMATION)(unsafe.Pointer(&data[0]))
+		if entry.UniqueProcessID != 0 && entry.CreateTime > 0 {
+			name := entry.ImageName.String()
+			if len(name) >= 4 && strings.EqualFold(name[len(name)-4:], ".exe") {
+				name = name[:len(name)-4]
+			}
+			rows = append(rows, process{
+				Name: name, IDProcess: uint32(entry.UniqueProcessID), ThreadCount: entry.NumberOfThreads,
+				ElapsedTime: uint64(entry.CreateTime), Timestamp_Sys100NS: stamp,
+				PercentProcessorTime: uint64(entry.UserTime + entry.KernelTime), WorkingSet: uint64(entry.WorkingSetSize),
+			})
+		}
+		next := int(entry.NextEntryOffset)
+		if next == 0 {
+			return rows
+		}
+		if next < header || next > len(data) {
+			return nil
+		}
+		data = data[next:]
+	}
+	return nil
 }
 
 func (state *processState) sample(points *batch, rows []process) {

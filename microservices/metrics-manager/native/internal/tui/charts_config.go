@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const DefaultChartsConfigPath = "/etc/metrics-manager/tui-charts.json"
+var DefaultChartsConfigPath = defaultConfigPath("tui-charts.json")
 
 type ChartsConfig struct {
 	SPDXFileCopyrightText string        `json:"SPDX-FileCopyrightText,omitempty"`

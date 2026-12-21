@@ -12,6 +12,8 @@ import (
 type gpuState struct {
 	*adapter
 	sysman    *sysman
+	engines   *engineCounter
+	usingWMI  bool
 	nodes     map[uint32]string
 	clients   map[string]clientTime
 	shared    uint64
@@ -48,7 +50,7 @@ func openGPU() *gpuState {
 	return &gpuState{
 		maxFanRPM: maxFanRPM,
 		adapter:   device, sysman: openSysman(device.address),
-		nodes: make(map[uint32]string), shared: shared, dedicated: dedicated,
+		engines: openEngineCounter(), nodes: make(map[uint32]string), shared: shared, dedicated: dedicated,
 	}
 }
 
@@ -66,9 +68,22 @@ func clientID(name, prefix string) (uint32, string, bool) {
 
 var engineName = regexp.MustCompile(`^_eng_(\d+)_engtype_([a-zA-Z0-9]*)$`)
 
+func (gpu *gpuState) close() {
+	gpu.engines.close()
+	gpu.adapter.close()
+}
+
 func (gpu *gpuState) collectClients(points *batch, processes *processState) {
-	filter := "WHERE Name LIKE '%" + gpu.prefix
-	fields := gpu.sampleEngines(points, processes.processes, query[engineRow](counterPrefix+"GPUEngine", filter+"_eng_%'"))
+	rows := gpu.engines.read()
+	useWMI := len(rows) == 0
+	if useWMI != gpu.usingWMI {
+		gpu.clients = nil
+		gpu.usingWMI = useWMI
+	}
+	if useWMI {
+		rows = query[engineRow](counterPrefix+"GPUEngine", "WHERE Name LIKE '%"+gpu.prefix+"_eng_%'")
+	}
+	fields := gpu.sampleEngines(points, processes.processes, rows)
 	gpu.collectClientMemory(fields)
 	for pid, values := range fields {
 		if proc, ok := processes.processes[pid]; ok {

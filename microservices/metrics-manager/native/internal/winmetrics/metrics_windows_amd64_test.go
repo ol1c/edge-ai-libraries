@@ -182,6 +182,46 @@ func TestGPUThrottle(t *testing.T) {
 	}
 }
 
+func TestEngineCounterMatchesWMI(t *testing.T) {
+	counter := openEngineCounter()
+	defer counter.close()
+	before := counter.read()
+	if len(before) == 0 {
+		t.Skip("no GPU engine PDH counters")
+	}
+	index := func(rows []engineRow) map[string]engineRow {
+		byName := make(map[string]engineRow)
+		for _, row := range rows {
+			byName[strings.ToLower(row.Name)] = row
+		}
+		return byName
+	}
+	first := index(before)
+	rows := query[engineRow](counterPrefix+"GPUEngine", "")
+	if len(rows) == 0 {
+		t.Skip("no WMI GPU engine counters for comparison")
+	}
+	last := index(counter.read())
+	matched, active := 0, 0
+	for _, row := range rows {
+		key := strings.ToLower(row.Name)
+		low, high := first[key], last[key]
+		if low.Name == "" || high.Name == "" || low.RunningTime > high.RunningTime {
+			continue
+		}
+		if row.RunningTime >= low.RunningTime && row.RunningTime <= high.RunningTime && high.Timestamp_Sys100NS > low.Timestamp_Sys100NS {
+			matched++
+			if row.RunningTime != 0 {
+				active++
+			}
+		}
+	}
+	t.Logf("PDH/WMI: %d of %d counters matched, %d nonzero", matched, len(rows), active)
+	if matched == 0 || matched*10 < len(rows)*9 {
+		t.Fatal("GPU counter names or units differ")
+	}
+}
+
 func TestClientEngines(t *testing.T) {
 	gpu := gpuState{adapter: &adapter{prefix: "GPU"}, nodes: make(map[uint32]string)}
 	processes := map[uint32]process{7: {Name: "task", ElapsedTime: 10}}
@@ -208,6 +248,20 @@ func TestProcessOwner(t *testing.T) {
 	if len(tags) != 2 || tags[0].Key != "uid" || !strings.HasPrefix(tags[0].Value, "S-1-") || tags[1].Key != "user" || tags[1].Value == "" {
 		t.Fatal("expected SID and user for current process")
 	}
+}
+
+func TestProcessSnapshot(t *testing.T) {
+	state := processState{buffer: make([]byte, 256)}
+	for _, row := range state.snapshot() {
+		if row.IDProcess != uint32(os.Getpid()) {
+			continue
+		}
+		if row.Name == "" || row.ElapsedTime == 0 || row.ThreadCount == 0 || row.WorkingSet == 0 || row.Timestamp_Sys100NS == 0 {
+			t.Fatalf("incomplete process snapshot: %+v", row)
+		}
+		return
+	}
+	t.Fatal("current process missing from system snapshot")
 }
 
 func TestProcessSamples(t *testing.T) {
@@ -264,6 +318,31 @@ func TestACPIOption(t *testing.T) {
 		if !enabled && zones != 0 {
 			t.Fatal("ACPI samples emitted while disabled")
 		}
+	}
+}
+
+func BenchmarkWindowsCollection(bench *testing.B) {
+	collector := New()
+	defer collector.Close()
+	collector.Collect()
+	bench.Run("cycle", func(bench *testing.B) {
+		for bench.Loop() {
+			collector.Collect()
+		}
+	})
+	bench.Run("processes", func(bench *testing.B) {
+		for bench.Loop() {
+			var points batch
+			collector.proc.collect(&points)
+		}
+	})
+	if collector.gpu != nil {
+		bench.Run("gpu-clients", func(bench *testing.B) {
+			for bench.Loop() {
+				var points batch
+				collector.gpu.collectClients(&points, &collector.proc)
+			}
+		})
 	}
 }
 

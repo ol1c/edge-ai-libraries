@@ -135,6 +135,23 @@ powerstat_core_cpu_temperature_celsius{cpu_id="1"} 51
 	}
 }
 
+func TestWindowsOptionalSensors(t *testing.T) {
+	data := `cpu_core_highres_mean_c 42.25
+cpu_core_highres_min_c NaN
+cpu_pmt_temperature_celsius{container_byte="16:1"} 39
+windows_cpu_interrupts_total{cpu_id="0,10"} 4567
+windows_cpu_interrupts_total{cpu_id="0,2"} 0
+`
+	panels := buildFixture(t, data).Optional
+	if len(panels) != 3 || len(panels[0].Rows) != 1 || len(panels[2].Rows) != 2 || panels[2].Rows[0].Value != "0" {
+		t.Fatalf("unexpected panels: %+v", panels)
+	}
+	view := renderFixture(t, hostExposition+data)
+	for _, text := range []string{"Hottest CPU core/module", "42.25", "CPU PMT sensors", "16:1", "Windows CPU interrupts", "4567"} {
+		wantContains(t, view, text)
+	}
+}
+
 func TestWindowsDiagnosticsPanel(t *testing.T) {
 	if strings.Contains(renderFixture(t, hostExposition), "Windows CPU diagnostics") {
 		t.Fatal("unexpected Windows diagnostics without samples")

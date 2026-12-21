@@ -48,6 +48,22 @@ func buildOptionalPanels(idx *Index, raplDomains []RAPLPower) []OptionalPanel {
 	}
 	appendPanel(temperature)
 
+	cores := OptionalPanel{Title: "Hottest CPU core/module (100 ms)"}
+	for _, field := range []string{"sample", "min", "max", "mean"} {
+		for _, sample := range idx.All("cpu_core_highres_" + field + "_c") {
+			addOptionalSample(&cores, field, sample, " °C")
+		}
+	}
+	appendPanel(cores)
+
+	sensors := OptionalPanel{Title: "CPU PMT sensors"}
+	for _, sample := range idx.All("cpu_pmt_temperature_celsius") {
+		if location := sample.Labels["container_byte"]; location != "" {
+			addOptionalSample(&sensors, "container:byte "+location, sample, " °C")
+		}
+	}
+	appendPanel(sensors)
+
 	zones := OptionalPanel{Title: "ACPI thermal zones"}
 	for _, sample := range idx.All("thermal_zone_temperature_c") {
 		if zone := sample.Labels["zone"]; zone != "" {
@@ -85,6 +101,25 @@ func buildOptionalPanels(idx *Index, raplDomains []RAPLPower) []OptionalPanel {
 		addOptionalSample(&interrupts, label, sample, "")
 	}
 	appendPanel(interrupts)
+
+	counters := OptionalPanel{Title: "Windows CPU interrupts (counters)"}
+	counts := make(map[string]float64)
+	var ids []string
+	for _, sample := range idx.All("windows_cpu_interrupts_total") {
+		id := sample.Labels["cpu_id"]
+		if id == "" || math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) {
+			continue
+		}
+		if _, found := counts[id]; !found {
+			ids = append(ids, id)
+		}
+		counts[id] = sample.Value
+	}
+	sortCPUIds(ids)
+	for _, id := range ids {
+		counters.Rows = append(counters.Rows, OptionalRow{Label: "CPU " + id, Value: fmt.Sprintf("%.0f", counts[id])})
+	}
+	appendPanel(counters)
 
 	interfaces := make(map[string]*OptionalPanel)
 	for _, name := range idx.NamesWithPrefix("ethtool_") {

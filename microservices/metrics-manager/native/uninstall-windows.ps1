@@ -34,7 +34,7 @@ if (!$targets) { return }
 $active = Get-Process -Name telegraf,mm-tui,mm-plugin-windows,go -ErrorAction SilentlyContinue | Where-Object {
     $_.Path -and $_.Path.StartsWith("$app\", [StringComparison]::OrdinalIgnoreCase)
 }
-if ($active -and !$WhatIfPreference) { throw 'Close the dashboard (q), collector (Ctrl+C) and any running prototype builds first.' }
+if ($active -and !$WhatIfPreference) { throw 'Close the dashboard (q), stop the background collector (start-windows.ps1 -Stop) and finish any prototype builds first.' }
 if (!$PSCmdlet.ShouldProcess(($targets.FullName -join ', '), 'Remove Metrics Manager console binaries and bundled Go SDK')) { return }
 foreach ($target in $targets) {
     Remove-Item -LiteralPath $target.FullName -Force -Recurse:$target.PSIsContainer -Confirm:$false

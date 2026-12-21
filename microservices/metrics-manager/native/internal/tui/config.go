@@ -9,15 +9,29 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
 )
 
-const (
-	DefaultConfigPath = "/etc/metrics-manager/tui-dashboard.json"
-	maxConfigSize     = 1 << 20
-)
+const maxConfigSize = 1 << 20
+
+var DefaultConfigPath = defaultConfigPath("tui-dashboard.json")
+
+func defaultConfigPath(name string) string {
+	if runtime.GOOS == "windows" {
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			return filepath.Join(local, "MM-prototype", name)
+		}
+		if executable, err := os.Executable(); err == nil {
+			return filepath.Join(filepath.Dir(executable), name)
+		}
+		return ""
+	}
+	return "/etc/metrics-manager/" + name
+}
 
 type DashboardConfig struct {
 	SPDXFileCopyrightText string               `json:"SPDX-FileCopyrightText,omitempty"`

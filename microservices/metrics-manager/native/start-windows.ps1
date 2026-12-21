@@ -50,6 +50,17 @@ function Build-Program($Name) {
     return $binary
 }
 
+function Initialize-Tui {
+    $clientPath = Build-Program 'mm-tui'
+    foreach ($name in 'tui-dashboard.json', 'tui-charts.json') {
+        $destination = Join-Path $app $name
+        if (!(Test-Path -LiteralPath $destination)) {
+            [IO.File]::Copy((Join-Path $PSScriptRoot "packaging\etc\$name"), $destination, $false)
+        }
+    }
+    return $clientPath
+}
+
 function Sync-MetricsOptions {
     $source = Join-Path $windows 'metrics-options.conf'
     $settings = Join-Path $app 'metrics-options.conf'
@@ -138,7 +149,7 @@ if ($listener) {
         if ($Rebuild) {
             Write-Warning 'Collector already running. Rebuilding only mm-tui. Stop the collector first to rebuild both programs.'
         }
-        $client = Build-Program 'mm-tui'
+        $client = Initialize-Tui
         $existing = Get-Process -Id $local.OwningProcess
         try { Wait-Collector $existing } finally { $existing.Dispose() }
         Sync-MetricsOptions
@@ -159,7 +170,7 @@ $collector = $null
 $completed = $false
 try {
     $env:MM_WINDOWS_PLUGIN = Build-Program 'mm-plugin-windows'
-    if ($Tui) { $client = Build-Program 'mm-tui' }
+    if ($Tui) { $client = Initialize-Tui }
     $profiles = Join-Path $app 'telegraf.d'
     New-Item -ItemType Directory -Force -Path $profiles | Out-Null
     Sync-MetricsOptions

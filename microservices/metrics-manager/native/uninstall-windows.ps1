@@ -31,11 +31,34 @@ $targets = foreach ($relative in 'mm-tui.exe', 'mm-tui.exe~', 'mm-plugin-windows
     }
 }
 if (!$targets) { return }
-$active = Get-Process -Name telegraf,mm-tui,mm-plugin-windows,go -ErrorAction SilentlyContinue | Where-Object {
-    $_.Path -and $_.Path.StartsWith("$app\", [StringComparison]::OrdinalIgnoreCase)
+$executables = foreach ($target in $targets) {
+    if ($target.PSIsContainer) { Join-Path $target.FullName 'bin\go.exe' }
+    else { $target.FullName }
 }
-if ($active -and !$WhatIfPreference) { throw 'Close the dashboard (q), stop the background collector (start-windows.ps1 -Stop) and finish any prototype builds first.' }
-if (!$PSCmdlet.ShouldProcess(($targets.FullName -join ', '), 'Remove Metrics Manager console binaries and bundled Go SDK')) { return }
+function Get-InstallationProcess {
+    Get-Process -Name telegraf,mm-tui,mm-plugin-windows,go -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path -in $executables } |
+        Sort-Object { $_.ProcessName -ne 'telegraf' }
+}
+
+$active = @(Get-InstallationProcess)
+$action = 'Remove Metrics Manager console binaries and bundled Go SDK'
+if ($active) {
+    $names = $active | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }
+    $action = "Stop $($names -join ', '), then remove Metrics Manager console binaries and bundled Go SDK"
+}
+if (!$PSCmdlet.ShouldProcess(($targets.FullName -join ', '), $action)) { return }
+foreach ($process in $active) {
+    if ($process.HasExited) { continue }
+    Write-Host "Stopping $($process.ProcessName) (PID $($process.Id))..."
+    try {
+        $process.Kill()
+    } catch {
+        if (!$process.HasExited) { throw }
+    }
+    if (!$process.WaitForExit(5000)) { throw "PID $($process.Id) is still running. No files removed." }
+}
+if (Get-InstallationProcess) { throw 'Metrics Manager processes are still running. No files removed. Retry uninstall.' }
 foreach ($target in $targets) {
     Remove-Item -LiteralPath $target.FullName -Force -Recurse:$target.PSIsContainer -Confirm:$false
 }

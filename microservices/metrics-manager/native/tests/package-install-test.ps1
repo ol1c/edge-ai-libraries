@@ -92,8 +92,13 @@ try {
     & $launcher -Rebuild
     $frame = & $launcher -Tui -Rebuild -Once
     if (!($frame -match 'usage +total') -or (Compare-Object $hashes (Get-FileHash -LiteralPath $dashboard,$charts).Hash)) { throw 'Upgrade failed or modified JSON.' }
-    & $launcher -Stop
+    $collectorId = (Get-Listener).OwningProcess
+    $plugins = @(Get-Process mm-plugin-windows | Where-Object { $_.Path -eq $plugin })
+    & $uninstall -WhatIf
+    if (!$collectorId -or (Get-Listener).OwningProcess -ne $collectorId -or $plugins.Count -ne 2 -or
+        ($plugins | Where-Object HasExited) -or !(Test-Path $client)) { throw 'Uninstall preview changed the installation.' }
     & $uninstall -Confirm:$false
+    if ($plugins | Where-Object { !$_.WaitForExit(5000) }) { throw 'Plugin still running after uninstall.' }
     if ((Get-Listener) -or (Test-Path $client) -or (Test-Path $plugin) -or (Test-Path "$app\tools\go1.27.5\go") -or (Get-ChildItem $app -Filter telegraf.exe -Recurse)) { throw 'Incomplete removal.' }
     foreach ($path in $dashboard, $charts, $settings) {
         if (!(Test-Path -LiteralPath $path)) { throw "Uninstall removed $path" }

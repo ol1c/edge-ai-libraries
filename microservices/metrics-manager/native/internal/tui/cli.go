@@ -7,24 +7,31 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+	"runtime"
 	"time"
 
 	"github.com/open-edge-platform/edge-ai-libraries/microservices/metrics-manager/native/internal/source"
 )
 
 type StartupOptions struct {
-	Endpoint         string
-	Interval         time.Duration
-	Once             bool
-	Width            int
-	ConfigPath       string
-	ChartsConfigPath string
-	Version          bool
+	Start, Stop, Reload bool
+	Endpoint            string
+	Interval            time.Duration
+	Once                bool
+	Width               int
+	ConfigPath          string
+	ChartsConfigPath    string
+	Version             bool
 }
 
 // RegisterStartupFlags shares flag definitions with the CLI and in-TUI help.
 func RegisterStartupFlags(flags *flag.FlagSet) *StartupOptions {
 	options := &StartupOptions{}
+	if runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
+		flags.BoolVar(&options.Start, "start", false, "start the local collector without opening the dashboard")
+		flags.BoolVar(&options.Stop, "stop", false, "stop the local collector without uninstalling it")
+		flags.BoolVar(&options.Reload, "reload", false, "validate and apply local collector options and profiles without opening the dashboard")
+	}
 	flags.StringVar(&options.Endpoint, "endpoint", "http://127.0.0.1:9273/metrics",
 		"Prometheus exposition endpoint to read")
 	flags.DurationVar(&options.Interval, "interval", source.DefaultInterval,
@@ -50,6 +57,10 @@ func CommandLineHelp() string {
 	flags.SetOutput(&defaults)
 	RegisterStartupFlags(flags)
 	flags.PrintDefaults()
+	startup := "Start the Metrics Manager collectors before monitoring.\n"
+	if flags.Lookup("start") != nil {
+		startup = "The local collector stays running after you quit. Use -stop to stop it.\n"
+	}
 	return "Metrics Manager: monitor Intel CPU, GPU, NPU and optional network/storage telemetry.\n\n" +
 		"Usage: mm-tui [options]\n\n" +
 		"Options (one or two leading dashes):\n" +
@@ -63,7 +74,7 @@ func CommandLineHelp() string {
 		"  mm-tui -once -width 140\n" +
 		"  mm-tui -endpoint http://127.0.0.1:9273/metrics\n" +
 		"  mm-tui -config ./dashboard.json -charts-config ./charts.json\n\n" +
-		"Start the Metrics Manager collectors before monitoring.\n" +
+		startup +
 		"Use -config for layout, alerts, process limits/CPU mode and network/storage settings;\n" +
 		"use -charts-config for chart history and Details selection.\n" +
 		"Configuration changes take effect after restarting mm-tui.\n" +

@@ -22,6 +22,12 @@ var DefaultConfigPath = defaultConfigPath("tui-dashboard.json")
 
 func defaultConfigPath(name string) string {
 	if runtime.GOOS == "windows" {
+		if executable, err := os.Executable(); err == nil {
+			bin := filepath.Dir(executable)
+			if strings.EqualFold(filepath.Base(bin), "bin") {
+				return filepath.Join(filepath.Dir(bin), "config", name)
+			}
+		}
 		if local := os.Getenv("LOCALAPPDATA"); local != "" {
 			return filepath.Join(local, "MM-prototype", name)
 		}

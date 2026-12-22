@@ -310,7 +310,11 @@ func runProfiles(input io.Reader, output io.Writer, dir, executable string) erro
 			if !ok {
 				return nil
 			}
-			mgr.refresh()
+			if settings := activeSettings(filepath.Dir(dir)); settings != "" {
+				mgr.dir = filepath.Join(settings, "telegraf.d")
+				mgr.options.path = filepath.Join(settings, "metrics-options.conf")
+				mgr.refresh()
+			}
 		case event := <-mgr.events:
 			if err := mgr.process(event, output); err != nil {
 				return err

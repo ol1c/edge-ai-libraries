@@ -1,9 +1,33 @@
 #Requires -Version 5.1
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
-param()
+param([switch]$Prototype)
 
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT' -or !$env:LOCALAPPDATA) { throw 'Run this script on Windows.' }
+if (!$Prototype) {
+    if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Run in x64 PowerShell on Windows.' }
+    $key = 'HKCU:\Software\MetricsManager'
+    if (!(Test-Path -LiteralPath $key)) {
+        Write-Host 'Metrics Manager MSI is not installed. Use -Prototype only to remove the legacy build.'
+        return
+    }
+    $product = Get-ItemPropertyValue -LiteralPath $key -Name ProductCode
+    $code = [guid]::ParseExact($product, 'B').ToString('B').ToUpperInvariant()
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    if ($installer.ProductInfo($code, 'ProductName') -ne 'Metrics Manager') {
+        throw 'Unexpected Windows Installer registration. Nothing removed.'
+    }
+    if (!$PSCmdlet.ShouldProcess("Metrics Manager $code", 'Stop installed processes and uninstall; keep user settings')) { return }
+    $log = Join-Path $env:TEMP "metrics-manager-uninstall-$([guid]::NewGuid()).log"
+    $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList "/x $code /qn /norestart /L*v `"$log`"" -PassThru
+    $process.WaitForExit()
+    if ($process.ExitCode -notin 0,3010) { throw "Uninstall failed ($($process.ExitCode)). See $log" }
+    if ($process.ExitCode -eq 3010) { Write-Warning 'Windows Installer requested a restart.' }
+    $bin = Join-Path $env:LOCALAPPDATA 'MetricsManager\bin'
+    $env:Path = (($env:Path -split ';') | Where-Object { $_ -ne $bin }) -join ';'
+    Write-Host "Metrics Manager removed. User configuration retained. Installer log: $log"
+    return
+}
 $app = Join-Path $env:LOCALAPPDATA 'MM-prototype'
 if (!(Test-Path -LiteralPath $app)) { return }
 

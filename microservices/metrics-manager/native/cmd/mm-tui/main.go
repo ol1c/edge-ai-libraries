@@ -32,6 +32,8 @@ import (
 // version is overridden at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
+var prepareLocal func(*tui.StartupOptions) (bool, error)
+
 func main() {
 	options := tui.RegisterStartupFlags(flag.CommandLine)
 	flag.Parse()
@@ -39,6 +41,16 @@ func main() {
 	if options.Version {
 		fmt.Println("mm-tui", version)
 		return
+	}
+	if prepareLocal != nil {
+		done, err := prepareLocal(options)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mm-tui:", err)
+			os.Exit(1)
+		}
+		if done {
+			return
+		}
 	}
 
 	config, err := tui.LoadDashboardConfig(options.ConfigPath)

@@ -1,13 +1,19 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([ValidateRange(10, 86400)][int]$Seconds = 60)
+param(
+    [Parameter(Mandatory)][string]$Package,
+    [string]$UpgradePackage,
+    [switch]$InstallInCleanProfile,
+    [ValidateRange(10, 86400)][int]$Seconds = 60
+)
 
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 $admin = $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if ($admin) { Write-Warning 'Elevated session: this run does not verify standard-user permissions.' }
+$Package = (Resolve-Path -LiteralPath $Package).Path
+if ($UpgradePackage) { $UpgradePackage = (Resolve-Path -LiteralPath $UpgradePackage).Path }
 $native = Split-Path -Parent $PSScriptRoot
-$launcher = Join-Path $native 'start-windows.ps1'
+$install = Join-Path $native 'install-windows.ps1'
 $uninstall = Join-Path $native 'uninstall-windows.ps1'
 $endpoint = 'http://127.0.0.1:9273/metrics'
 function Get-Listener {
@@ -17,25 +23,56 @@ if (Get-Listener) { throw 'Port 9273 is busy. Stop the collector before testing.
 
 $previous = $env:LOCALAPPDATA
 $root = Join-Path $env:TEMP "MM test $([guid]::NewGuid())"
-$app = Join-Path $root 'MM-prototype'
-$settings = Join-Path $app 'metrics-options.conf'
-$client = Join-Path $app 'mm-tui.exe'
-$plugin = Join-Path $app 'mm-plugin-windows.exe'
-$dashboard = Join-Path $app 'tui-dashboard.json'
-$charts = Join-Path $app 'tui-charts.json'
+$app = Join-Path $root 'MetricsManager'
+$registration = 'HKCU:\Software\MetricsManager'
+$originalPath = [Environment]::GetEnvironmentVariable('Path','User')
+if ($InstallInCleanProfile) {
+    $app = Join-Path $previous 'MetricsManager'
+    if ($admin -or (Test-Path $app) -or (Test-Path $registration) -or (Test-Path "$previous\MM-prototype") -or
+        ($previous -ne [Environment]::GetFolderPath('LocalApplicationData'))) {
+        throw 'MSI registration requires an isolated clean standard-user profile.'
+    }
+}
+$settings = Join-Path $app 'config\metrics-options.conf'
+$client = Join-Path $app 'bin\mm-tui.exe'
+$plugin = Join-Path $app 'runtime\mm-plugin-windows.exe'
+$dashboard = Join-Path $app 'config\tui-dashboard.json'
+$charts = Join-Path $app 'config\tui-charts.json'
+function Invoke-Client {
+    & $client @args
+    if ($LASTEXITCODE) { throw "mm-tui $args failed: $LASTEXITCODE" }
+}
+function Assert-UserPath {
+    $saved = $env:Path
+    try {
+        $userPath = [Environment]::GetEnvironmentVariable('Path','User')
+        $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + $userPath
+        if (@(($userPath -split ';') | Where-Object { $_.TrimEnd('\') -eq "$app\bin" }).Count -ne 1 -or
+            (Get-Command mm-tui).Source -ne $client) { throw 'Expected one usable user PATH entry.' }
+        $version = & mm-tui -version
+        if ($LASTEXITCODE) { throw 'Could not launch mm-tui through PATH.' }
+        Write-Host "User PATH: $version"
+        return $version
+    } finally { $env:Path = $saved }
+}
 New-Item -ItemType Directory -Path $root | Out-Null
 try {
-    $env:LOCALAPPDATA = $root
-    & $launcher
+    if ($InstallInCleanProfile) {
+        & $install -Package $Package
+        $firstVersion = Assert-UserPath
+        $firstCode = Get-ItemPropertyValue $registration -Name ProductCode
+    } else {
+        $extract = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList "/a `"$Package`" /qn TARGETDIR=`"$root`"" -PassThru -Wait
+        if ($extract.ExitCode) { throw "MSI image extraction failed: $($extract.ExitCode)" }
+        $env:LOCALAPPDATA = $root
+        Invoke-Client -msi-action=install
+    }
+    if (!(Get-Listener)) { throw 'Collector did not start after installation.' }
     $server = Get-Process -Id (Get-Listener).OwningProcess
     if (!$server.Path.StartsWith("$app\", [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected collector path.' }
-    try {
-        & $launcher
-        throw 'Duplicate start succeeded.'
-    } catch {
-        if ($_.Exception.Message -notlike 'Port 9273 is in use*') { throw }
-    }
-    $frame = & $launcher -Tui -Once
+    Invoke-Client -start
+    $frame = Invoke-Client -once -width 120
+    if ($server.Id -ne (Get-Listener).OwningProcess) { throw 'Duplicate start or transient collector.' }
     if (!($frame -match 'usage +total') -or !($frame -match 'used +[0-9]')) { throw 'Missing CPU or RAM.' }
     foreach ($path in $dashboard, $charts, $plugin, $client, $settings) {
         if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
@@ -45,6 +82,13 @@ try {
     $hashes = (Get-FileHash -LiteralPath $dashboard,$charts).Hash
     $options = (Get-Content -LiteralPath $settings) -replace '^(ENABLE_[A-Z_]+)=.*$', '$1=true'
     [IO.File]::WriteAllLines($settings, [string[]]$options)
+    Copy-Item -LiteralPath "$native\packaging\windows\examples\internal.conf" -Destination "$app\config\telegraf.d\internal.conf"
+    $null = Invoke-Client -once
+    if ($server.WaitForExit(3000)) { throw 'Collector exited before reload.' }
+    $pending = (Invoke-WebRequest -UseBasicParsing -Uri $endpoint -TimeoutSec 4).Content
+    if ($pending -match '(?m)^(profile_internal_|windows_cpu_diagnostics_)') { throw 'Unapproved settings became active.' }
+    Invoke-Client -reload
+    $revision = Get-Content -Raw "$app\active\current"
     $workers = @(Get-Process mm-plugin-windows | Where-Object { $_.Path -eq $plugin })
     if ($workers.Count -ne 2) { throw 'Expected hardware and profile plugins.' }
     $startCPU = ($workers | Measure-Object CPU -Sum).Sum
@@ -84,32 +128,88 @@ try {
     $endMB = ($workers | Measure-Object WorkingSet64 -Sum).Sum / 1MB
     Write-Host ('Plugins: {0} fresh samples in {1:N1}s; CPU {2:N2}% of host; working set start/peak/end {3:N1}/{4:N1}/{5:N1} MiB; handle delta {6}' -f $fresh,$clock.Elapsed.TotalSeconds,$cpu,$startMB,$peakMB,$endMB,$handles)
     if ($fresh -lt $Seconds / 2) { throw 'Too few fresh plugin samples.' }
+    if ($metrics -notmatch '(?m)^profile_internal_' -or $metrics -notmatch '(?m)^windows_cpu_diagnostics_' -or
+        $server.Id -ne (Get-Listener).OwningProcess) { throw 'Reload did not preserve the collector or apply options and profile.' }
+    [IO.File]::WriteAllText($settings, 'ENABLE_NETWORK=invalid')
+    try {
+        $check = Start-Process -FilePath $client -ArgumentList '-reload' -NoNewWindow -PassThru -Wait `
+            -RedirectStandardError "$root\diagnostics.txt" -RedirectStandardOutput "$root\frame.txt"
+        if (!$check.ExitCode -or (Get-Content -Raw "$root\diagnostics.txt") -notmatch 'metrics-options.conf: line 1' -or
+            (Get-Content -Raw "$app\active\current") -ne $revision) {
+            throw 'Invalid configuration was not rejected with an actionable error.'
+        }
+        if ($server.WaitForExit(6000)) { throw 'Invalid settings stopped the collector.' }
+        $retained = (Invoke-WebRequest -UseBasicParsing -Uri $endpoint -TimeoutSec 4).Content
+        if ($retained -notmatch '(?m)^windows_cpu_diagnostics_' -or $server.Id -ne (Get-Listener).OwningProcess) {
+            throw 'Invalid settings replaced the last working configuration.'
+        }
+    } finally { [IO.File]::WriteAllLines($settings, [string[]]$options) }
     $frame = & $client -endpoint $endpoint -once -width 140
     if ($LASTEXITCODE) { throw 'Dashboard failed with custom JSON.' }
     $frame | Select-String 'Windows CPU|Hottest CPU|CPU PMT|ACPI thermal|RAPL power|Per-CPU telemetry|Network |Storage |Filesystem|Disk I/O' | ForEach-Object { Write-Host ($_.Line -replace '[^ -~]', '').Trim() }
-    & $launcher -Stop
+    if ($InstallInCleanProfile) {
+        if ($UpgradePackage) {
+            & $install -Package $UpgradePackage
+            $secondVersion = Assert-UserPath
+            if ($secondVersion -eq $firstVersion -or (Get-ItemPropertyValue $registration -Name ProductCode) -eq $firstCode) {
+                throw 'Upgrade did not change version and product code.'
+            }
+        }
+    } else {
+        Invoke-Client -msi-action=prepare
+        if (Get-Listener) { throw 'Prepare did not stop the collector.' }
+        Invoke-Client -msi-action=resume
+    }
+    if (!(Get-Listener)) { throw 'Running collector was not restored.' }
+    [IO.File]::WriteAllText($settings, 'ENABLE_NETWORK=invalid')
+    try { Invoke-Client -stop } finally { [IO.File]::WriteAllLines($settings, [string[]]$options) }
+    Invoke-Client -stop
     if (Get-Listener) { throw 'Port still in use after stop.' }
-    & $launcher -Rebuild
-    $frame = & $launcher -Tui -Rebuild -Once
+    if ($InstallInCleanProfile) {
+        if ($UpgradePackage) { & $install -Package $UpgradePackage } else { & $install -Package $Package }
+    } else {
+        Invoke-Client -msi-action=prepare
+        Invoke-Client -msi-action=resume
+    }
+    if (Get-Listener) { throw 'Maintenance restarted a stopped collector.' }
+    if ((Get-Content -Raw "$app\active\current") -ne $revision) { throw 'Maintenance changed collector settings.' }
+    Invoke-Client -reload
+    if (Get-Listener) { throw 'Reload started a stopped collector.' }
+    $revision = Get-Content -Raw "$app\active\current"
+    [IO.File]::WriteAllText($settings, 'ENABLE_TURBOSTAT=false')
+    $occupied = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,9273)
+    try {
+        $occupied.Start()
+        & $client -start
+        if (!$LASTEXITCODE -or (Get-Listener).OwningProcess -ne $PID) { throw 'Foreign listener was not protected.' }
+    } finally { $occupied.Stop() }
+    $frame = Invoke-Client -once -width 120
+    if ((Get-Content -Raw "$app\active\current") -ne $revision) { throw 'Cold start applied pending edits.' }
     if (!($frame -match 'usage +total') -or (Compare-Object $hashes (Get-FileHash -LiteralPath $dashboard,$charts).Hash)) { throw 'Upgrade failed or modified JSON.' }
     $collectorId = (Get-Listener).OwningProcess
     $plugins = @(Get-Process mm-plugin-windows | Where-Object { $_.Path -eq $plugin })
-    & $uninstall -WhatIf
-    if (!$collectorId -or (Get-Listener).OwningProcess -ne $collectorId -or $plugins.Count -ne 2 -or
-        ($plugins | Where-Object HasExited) -or !(Test-Path $client)) { throw 'Uninstall preview changed the installation.' }
-    & $uninstall -Confirm:$false
+    if ($InstallInCleanProfile) {
+        & $uninstall -WhatIf
+        if (!$collectorId -or (Get-Listener).OwningProcess -ne $collectorId -or $plugins.Count -ne 2 -or
+            ($plugins | Where-Object HasExited) -or !(Test-Path $client)) { throw 'Uninstall preview changed the installation.' }
+        & $uninstall -Confirm:$false
+        if ((Test-Path $registration) -or (Test-Path $client) -or (Test-Path $plugin) -or
+            ([string][Environment]::GetEnvironmentVariable('Path','User') -ne [string]$originalPath)) { throw 'Incomplete MSI removal or user PATH changed.' }
+    } else {
+        Invoke-Client -msi-action=remove
+    }
     if ($plugins | Where-Object { !$_.WaitForExit(5000) }) { throw 'Plugin still running after uninstall.' }
-    if ((Get-Listener) -or (Test-Path $client) -or (Test-Path $plugin) -or (Test-Path "$app\tools\go1.27.5\go") -or (Get-ChildItem $app -Filter telegraf.exe -Recurse)) { throw 'Incomplete removal.' }
+    if (Get-Listener) { throw 'Collector still running after removal.' }
     foreach ($path in $dashboard, $charts, $settings) {
         if (!(Test-Path -LiteralPath $path)) { throw "Uninstall removed $path" }
     }
-    Write-Host "Installation test passed. Elevated: $admin"
+    Write-Host "Package test passed. MSI registered and uninstalled: $InstallInCleanProfile. Elevated: $admin"
 } finally {
     try {
-        $listener = Get-Listener
-        if ($listener) {
-            $owner = Get-Process -Id $listener.OwningProcess
-            if ($owner.Path -and $owner.Path.StartsWith("$app\", [StringComparison]::OrdinalIgnoreCase)) { & $launcher -Stop }
+        if ($InstallInCleanProfile) {
+            if (Test-Path $registration) { & $uninstall -Confirm:$false }
+        } elseif (Test-Path -LiteralPath $client) {
+            & $client -stop
         }
     } finally {
         $env:LOCALAPPDATA = $previous

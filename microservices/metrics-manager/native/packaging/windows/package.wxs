@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Metrics Manager" Language="1033" Version="$(var.Version)" Manufacturer="Intel Corporation" UpgradeCode="63BF7E14-5C50-49F4-B07B-FD0E3CBC914B">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" />
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="The same or a newer version of Metrics Manager is installed." />
+    <Condition Message="Install Metrics Manager for the current user only.">NOT ALLUSERS</Condition>
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="AppDir" Name="MetricsManager">
+          <Component Id="Registration" Guid="3F2C4925-B82F-4EAD-84AF-E3C932D9C6A5">
+            <RegistryValue Root="HKCU" Key="Software\MetricsManager" Name="ProductCode" Type="string" Value="[ProductCode]" KeyPath="yes" />
+            <File Source="$(var.Stage)\LICENSE.txt" />
+            <File Source="$(var.Stage)\third-party.txt" />
+            <RemoveFolder Id="RemoveApp" On="uninstall" />
+          </Component>
+          <Directory Id="BinDir" Name="bin">
+            <Component Id="Dashboard" Guid="70CE9491-CA3D-4F87-98E7-1440E4957209">
+              <RegistryValue Root="HKCU" Key="Software\MetricsManager" Name="Bin" Type="string" Value="[BinDir]" KeyPath="yes" />
+              <File Id="Client" Source="$(var.Stage)\mm-tui.exe" />
+              <Environment Id="UserPath" Name="PATH" Action="set" Part="last" System="no" Permanent="no" Value="[AppDir]bin" />
+              <RemoveFolder Id="RemoveBin" On="uninstall" />
+            </Component>
+          </Directory>
+          <Directory Id="RuntimeDir" Name="runtime">
+            <Component Id="Collector" Guid="A73DE66C-38A7-4B02-8289-244467BF16C3">
+              <RegistryValue Root="HKCU" Key="Software\MetricsManager" Name="Runtime" Type="string" Value="[RuntimeDir]" KeyPath="yes" />
+              <File Source="$(var.Stage)\mm-plugin-windows.exe" />
+              <File Source="$(var.Stage)\telegraf.exe" />
+              <File Source="$(var.Stage)\telegraf-windows.conf" />
+              <RemoveFolder Id="RemoveRuntime" On="uninstall" />
+            </Component>
+          </Directory>
+          <Directory Id="DefaultsDir" Name="defaults">
+            <Component Id="Defaults" Guid="491134D4-1195-489E-8833-7C6AF0E9BDAF">
+              <RegistryValue Root="HKCU" Key="Software\MetricsManager" Name="Defaults" Type="string" Value="[DefaultsDir]" KeyPath="yes" />
+              <File Source="$(var.Stage)\metrics-options.conf" />
+              <File Source="$(var.Stage)\tui-dashboard.json" />
+              <File Source="$(var.Stage)\tui-charts.json" />
+              <RemoveFolder Id="RemoveDefaults" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="MetricsManager" Title="Metrics Manager" Level="1">
+      <ComponentRef Id="Registration" />
+      <ComponentRef Id="Dashboard" />
+      <ComponentRef Id="Collector" />
+      <ComponentRef Id="Defaults" />
+    </Feature>
+    <CustomAction Id="PrepareUpdate" Directory="AppDir" ExeCommand="&quot;[BinDir]mm-tui.exe&quot; -msi-action=prepare" Execute="immediate" Return="check" />
+    <CustomAction Id="StopForRemoval" Directory="AppDir" ExeCommand="&quot;[BinDir]mm-tui.exe&quot; -msi-action=remove" Execute="immediate" Return="check" />
+    <CustomAction Id="StartAfterInstall" FileKey="Client" ExeCommand="-msi-action=install" Execute="immediate" Return="ignore" />
+    <CustomAction Id="ResumeAfterUpdate" FileKey="Client" ExeCommand="-msi-action=resume" Execute="immediate" Return="ignore" />
+    <CustomAction Id="ResumeOnRollback" FileKey="Client" ExeCommand="-msi-action=resume" Execute="rollback" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="PrepareUpdate" Before="InstallValidate">(WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL" OR UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="StopForRemoval" Before="PrepareUpdate">Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="ResumeOnRollback" After="InstallInitialize">(WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL" OR UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="StartAfterInstall" After="InstallFinalize">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT REMOVE</Custom>
+      <Custom Action="ResumeAfterUpdate" After="StartAfterInstall">(WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL" OR UPGRADINGPRODUCTCODE)</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

@@ -2,14 +2,53 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
-    [string]$WixBin = "$env:WIX\bin",
-    [string]$Go = 'go.exe',
+    [string]$WixBin,
+    [string]$Go,
     [string]$TelegrafArchive,
     [string]$OutputDirectory = (Get-Location).Path
 )
 
 $ErrorActionPreference = 'Stop'
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Build in x64 PowerShell on Windows.' }
+Get-Command -CommandType Application -Name 'curl.exe', 'tar.exe' | Out-Null
+
+$paths = foreach ($scope in 'Process', 'Machine', 'User') {
+    foreach ($entry in [Environment]::GetEnvironmentVariable('Path', $scope) -split ';') {
+        $directory = $entry.Trim().Trim('"')
+        if ($directory -match '^[A-Za-z]:[\\/]') { $directory }
+    }
+}
+$goCommand = if ($Go) { $Go } else { 'go' }
+$goPath = (Get-Command -Name $goCommand -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (!$goPath -and !$Go) {
+    $goDirs = @($paths) + @("$env:ProgramFiles\Go\bin", "$env:LOCALAPPDATA\Programs\Go\bin")
+    foreach ($dir in $goDirs) {
+        if (Test-Path -LiteralPath "$dir\go.exe" -PathType Leaf) {
+            $goPath = "$dir\go.exe"
+            break
+        }
+    }
+}
+if (!$goPath) { throw "Cannot find '$goCommand'. Install Go 1.25 or later, add go to PATH or specify -Go with the path to go.exe." }
+$Go = $goPath
+
+$wixDirs = if ($WixBin) {
+    $WixBin
+} else {
+    $paths
+    foreach ($scope in 'Process', 'User', 'Machine') {
+        $wixRoot = [Environment]::GetEnvironmentVariable('WIX', $scope)
+        if ($wixRoot) { "$wixRoot\bin" }
+    }
+    "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin"
+    "$env:ProgramFiles\WiX Toolset v3.14\bin"
+    "$HOME\WiX314"
+}
+$WixBin = $wixDirs | Where-Object {
+    (Test-Path -LiteralPath "$_\candle.exe" -PathType Leaf) -and (Test-Path -LiteralPath "$_\light.exe" -PathType Leaf)
+} | Select-Object -First 1
+if (!$WixBin) { throw 'WiX 3 not found. Add its bin directory to PATH, set WIX or specify -WixBin containing both candle.exe and light.exe.' }
+Write-Verbose "Go: $Go; WiX: $WixBin"
 $native = (Resolve-Path "$PSScriptRoot\..\..").Path
 $component = Split-Path $native
 $versions = Get-Content "$component\versions.env" | ConvertFrom-StringData

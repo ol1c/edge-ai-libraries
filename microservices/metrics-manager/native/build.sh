@@ -122,8 +122,16 @@ cp "$COMPONENT_DIR/docs/user-guide/get-started/terminal-dashboard.md" \
 cp -R "$COMPONENT_DIR/docs/user-guide/get-started/images" "$STAGE_DIR/doc/images"
 cp "$REPO_ROOT/LICENSE" "$STAGE_DIR/doc/LICENSE"
 
-# The third-party listing is generated rather than maintained by hand so that
-# it cannot drift from go.mod. The module list comes from the toolchain itself.
+build_info=$(docker run --rm \
+    -v "$STAGE_DIR/bin":/bin-staged:ro -w /bin-staged \
+    -u "$(id -u):$(id -g)" \
+    "$GO_IMAGE" \
+    go version -m mm-tui mm-plugin-cpu mm-plugin-gpu mm-plugin-npu mm-plugin-proc mm-plugin-membw mm-plugin-rapl)
+modules=$(printf '%s\n' "$build_info" | awk '
+    $1 == "path" { binaries++ }
+    $1 == "dep" { print "    " $2 " " $3; deps++ }
+    END { if (binaries != 7 || !deps) exit 1 }
+') || { echo 'build.sh: missing Go build information in staged binaries' >&2; exit 1; }
 {
     cat "$PACKAGING_DIR/doc/third_party_header.txt"
     printf '\nTelegraf %s\n    https://github.com/influxdata/telegraf\n    MIT License\n' \
@@ -131,16 +139,7 @@ cp "$REPO_ROOT/LICENSE" "$STAGE_DIR/doc/LICENSE"
     printf '\nqmassa %s\n    https://github.com/ulissesf/qmassa\n    MIT License\n' \
         "$QMASSA_VERSION"
     printf '\nGo modules linked into mm-tui and the collector plugins:\n\n'
-    docker run --rm \
-        -v "$NATIVE_DIR":/src -w /src \
-        -u "$(id -u):$(id -g)" \
-        -e GOFLAGS=-mod=readonly \
-        -e GOCACHE=/tmp/gocache -e GOMODCACHE=/tmp/gomod \
-        -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY \
-        -e http_proxy -e https_proxy -e no_proxy \
-        "$GO_IMAGE" \
-        go list -m -f '    {{.Path}} {{.Version}}' all |
-        grep -v '^    github.com/open-edge-platform/'
+    printf '%s\n' "$modules" | LC_ALL=C sort -u
 } >"$STAGE_DIR/doc/third_party_program.txt"
 
 # ---------------------------------------------------------------------------

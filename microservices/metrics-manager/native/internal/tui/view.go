@@ -998,7 +998,7 @@ func tableRow(columns []column, cells []string) string {
 
 // field renders one labelled value line.
 func field(label, value string) string {
-	padded := fmt.Sprintf("  %-*s", fieldLabelWidth, label)
+	padded := fmt.Sprintf("  %-*s ", fieldLabelWidth-1, label)
 
 	return labelStyle.Render(padded) + value + "\n"
 }

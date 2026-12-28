@@ -37,6 +37,11 @@ $bin = Join-Path $app 'bin'
 if (!(Test-Path -LiteralPath "$bin\mm-tui.exe" -PathType Leaf)) { throw "Dashboard missing after installation. See $log" }
 if ($bin -notin ($env:Path -split ';')) { $env:Path += ";$bin" }
 Write-Host "Metrics Manager installed. Run mm-tui. Configuration: $app\config"
+if (Test-Path -LiteralPath "$app\logs" -PathType Container) {
+    try {
+        $log = (Move-Item -LiteralPath $log -Destination "$app\logs" -PassThru -ErrorAction Stop).FullName
+    } catch { Write-Warning "Could not move installer log: $_" }
+}
 Write-Host "Installer log: $log"
 $failure = Join-Path $app 'logs\startup-error.txt'
 if (Test-Path -LiteralPath $failure) { Write-Warning (Get-Content -LiteralPath $failure -Raw) }

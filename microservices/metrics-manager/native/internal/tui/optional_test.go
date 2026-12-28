@@ -49,6 +49,14 @@ func TestOptionalPanelsAppearOnlyWithSamples(t *testing.T) {
 	}
 }
 
+func TestPMTSensorLabelSeparatedFromTemperature(t *testing.T) {
+	view := renderFixture(t, hostExposition+`cpu_pmt_temperature_celsius{container_byte="16:3"} 33
+`)
+	if !regexp.MustCompile(`container:byte 16:3 +33\.00 °C`).MatchString(view) {
+		t.Error("expected a space between the PMT sensor ID and its temperature")
+	}
+}
+
 func TestRAPLPanelRequiresSamplesAndShowsDomains(t *testing.T) {
 	exposition := hostExposition + `rapl_power_power_w{host="itest",domain="psys"} 9.83
 rapl_power_power_w{host="itest",domain="package-0"} 6.51

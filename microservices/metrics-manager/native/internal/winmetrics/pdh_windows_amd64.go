@@ -15,9 +15,14 @@ var (
 	pdhClose    = pdhDLL.NewProc("PdhCloseQuery")
 )
 
-type engineCounter struct {
-	query, counter uintptr
-	buffer         []byte
+type pdhQuery struct {
+	handle   uintptr
+	counters []pdhCounter
+}
+
+type pdhCounter struct {
+	handle uintptr
+	buffer []byte
 }
 
 type rawCounterItem struct {
@@ -28,34 +33,38 @@ type rawCounterItem struct {
 	multi         uint32
 }
 
-func openEngineCounter() *engineCounter {
-	var counter engineCounter
-	if !success(pdhOpen, 0, 0, uintptr(unsafe.Pointer(&counter.query))) {
+func openPDH(paths ...string) *pdhQuery {
+	query := &pdhQuery{counters: make([]pdhCounter, len(paths))}
+	if !success(pdhOpen, 0, 0, uintptr(unsafe.Pointer(&query.handle))) {
 		return nil
 	}
-	path, _ := windows.UTF16PtrFromString(`\GPU Engine(*)\Running Time`)
-	if !success(pdhAdd, counter.query, uintptr(unsafe.Pointer(path)), 0, uintptr(unsafe.Pointer(&counter.counter))) {
-		counter.close()
-		return nil
+	for index, name := range paths {
+		path, err := windows.UTF16PtrFromString(name)
+		if err != nil || !success(pdhAdd, query.handle, uintptr(unsafe.Pointer(path)), 0, uintptr(unsafe.Pointer(&query.counters[index].handle))) {
+			query.close()
+			return nil
+		}
 	}
-	return &counter
+	return query
 }
 
-func (counter *engineCounter) close() {
-	if counter != nil {
-		pdhClose.Call(counter.query)
+func (query *pdhQuery) close() {
+	if query != nil && query.handle != 0 {
+		pdhClose.Call(query.handle)
+		query.handle = 0
 	}
 }
 
-func (counter *engineCounter) read() []engineRow {
-	if counter == nil || !success(pdhCollect, counter.query) {
-		return nil
-	}
+func (query *pdhQuery) collect() bool {
+	return query != nil && query.handle != 0 && success(pdhCollect, query.handle)
+}
+
+func (counter *pdhCounter) read() []rawCounterItem {
 	const moreData = 0x800007d2
 	var count uint32
 	for attempt := 0; attempt < 3; attempt++ {
 		size := uint32(len(counter.buffer))
-		result, _, _ := pdhRawArray.Call(counter.counter, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(unsafe.SliceData(counter.buffer))))
+		result, _, _ := pdhRawArray.Call(counter.handle, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(unsafe.SliceData(counter.buffer))))
 		if uint32(result) == moreData && size > uint32(len(counter.buffer)) && size <= 64<<20 {
 			counter.buffer = make([]byte, size+size/4)
 			continue
@@ -63,16 +72,32 @@ func (counter *engineCounter) read() []engineRow {
 		if result != 0 || count == 0 || uintptr(count)*unsafe.Sizeof(rawCounterItem{}) > uintptr(len(counter.buffer)) {
 			return nil
 		}
-		items := unsafe.Slice((*rawCounterItem)(unsafe.Pointer(&counter.buffer[0])), count)
-		rows := make([]engineRow, 0, count)
-		for _, item := range items {
-			if item.status > 1 || item.name == nil || item.first < 0 {
-				continue
-			}
+		return unsafe.Slice((*rawCounterItem)(unsafe.Pointer(&counter.buffer[0])), count)
+	}
+	return nil
+}
+
+func (item rawCounterItem) valid() bool {
+	return item.status <= 1 && item.name != nil && item.first >= 0
+}
+
+type engineCounter struct{ *pdhQuery }
+
+func openEngineCounter() *engineCounter {
+	return &engineCounter{openPDH(`\GPU Engine(*)\Running Time`)}
+}
+
+func (counter *engineCounter) read() []engineRow {
+	if counter == nil || !counter.collect() {
+		return nil
+	}
+	items := counter.counters[0].read()
+	rows := make([]engineRow, 0, len(items))
+	for _, item := range items {
+		if item.valid() {
 			stamp := uint64(item.stamp.HighDateTime)<<32 | uint64(item.stamp.LowDateTime)
 			rows = append(rows, engineRow{windows.UTF16PtrToString(item.name), uint64(item.first), stamp})
 		}
-		return rows
 	}
-	return nil
+	return rows
 }

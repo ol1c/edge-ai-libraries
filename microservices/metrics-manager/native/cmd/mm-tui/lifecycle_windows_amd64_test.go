@@ -17,6 +17,9 @@ func TestLocalCommand(t *testing.T) {
 	}{
 		{"", true, false}, {"-once", true, false}, {"-start", true, false}, {"-stop", true, false},
 		{"-reload", true, false}, {"-reload -once", false, true}, {"-start -reload", false, true},
+		{"--uninstall", true, false}, {"-uninstall -keep-setup --what-if", true, false},
+		{"--keep-setup", false, true}, {"--what-if", false, true}, {"--uninstall -once", false, true},
+		{"-uninstall -start", false, true}, {"-uninstall -endpoint http://localhost", false, true},
 		{"-endpoint http://localhost:9999/metrics", false, false}, {"-version", false, false},
 		{"-start -stop", false, true}, {"-stop -once", false, true}, {"extra", false, true}, {"-interval 0", false, true},
 	} {

@@ -11,14 +11,15 @@ import (
 
 type gpuState struct {
 	*adapter
-	sysman    *sysman
-	engines   *engineCounter
-	usingWMI  bool
-	nodes     map[uint32]string
-	clients   map[string]clientTime
-	shared    uint64
-	dedicated uint64
-	maxFanRPM uint32
+	sysman       *sysman
+	engines      *engineCounter
+	clientMemory memoryCounter
+	usingWMI     bool
+	nodes        map[uint32]string
+	clients      map[string]clientTime
+	shared       uint64
+	dedicated    uint64
+	maxFanRPM    uint32
 }
 
 type clientTime struct {
@@ -48,9 +49,14 @@ func openGPU() *gpuState {
 		maxFanRPM = caps[6]
 	}
 	return &gpuState{
-		maxFanRPM: maxFanRPM,
-		adapter:   device, sysman: openSysman(device.address),
-		engines: openEngineCounter(), nodes: make(map[uint32]string), shared: shared, dedicated: dedicated,
+		adapter:      device,
+		sysman:       openSysman(device.address),
+		engines:      openEngineCounter(),
+		clientMemory: openMemoryCounter("GPU Process Memory"),
+		nodes:        make(map[uint32]string),
+		shared:       shared,
+		dedicated:    dedicated,
+		maxFanRPM:    maxFanRPM,
 	}
 }
 
@@ -70,6 +76,7 @@ var engineName = regexp.MustCompile(`^_eng_(\d+)_engtype_([a-zA-Z0-9]*)$`)
 
 func (gpu *gpuState) close() {
 	gpu.engines.close()
+	gpu.clientMemory.close()
 	gpu.adapter.close()
 }
 

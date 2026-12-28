@@ -42,6 +42,22 @@ function Invoke-Client {
     & $client @args
     if ($LASTEXITCODE) { throw "mm-tui $args failed: $LASTEXITCODE" }
 }
+function Test-MissingClientRepair([bool]$Running) {
+    $product = Get-ItemPropertyValue $registration -Name ProductCode
+    $backup = Join-Path $root "client-$Running.exe"
+    $log = Join-Path $root "repair-$Running.log"
+    $expected = (Get-FileHash -LiteralPath $client).Hash
+    Move-Item -LiteralPath $client -Destination $backup
+    try {
+        $repair = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList "/fa $product /qn /norestart /L*v `"$log`"" -PassThru
+        $repair.WaitForExit()
+        if ($repair.ExitCode) { throw "Missing client repair failed: $($repair.ExitCode)" }
+        if ((Get-FileHash -LiteralPath $client).Hash -ne $expected) { throw 'Repair did not restore the original client.' }
+        if ([bool](Get-Listener) -ne $Running) { throw 'Repair changed the collector state.' }
+    } finally {
+        if (!(Test-Path -LiteralPath $client)) { Move-Item -LiteralPath $backup -Destination $client }
+    }
+}
 function Assert-UserPath {
     $saved = $env:Path
     try {
@@ -58,6 +74,11 @@ function Assert-UserPath {
 New-Item -ItemType Directory -Path $root | Out-Null
 try {
     if ($InstallInCleanProfile) {
+        $setup = (New-Item -ItemType Directory -Path "$root\MetricsManager-Setup").FullName
+        $installedPackage = if ($UpgradePackage) { $UpgradePackage } else { $Package }
+        Copy-Item -LiteralPath $install,$uninstall,$installedPackage -Destination $setup
+        $copy = Join-Path $setup (Split-Path $installedPackage -Leaf)
+        if ($UpgradePackage) { $UpgradePackage = $copy } else { $Package = $copy }
         & $install -Package $Package
         $firstVersion = Assert-UserPath
         $firstCode = Get-ItemPropertyValue $registration -Name ProductCode
@@ -161,11 +182,13 @@ try {
         Invoke-Client -msi-action=resume
     }
     if (!(Get-Listener)) { throw 'Running collector was not restored.' }
+    if ($InstallInCleanProfile) { Test-MissingClientRepair $true }
     [IO.File]::WriteAllText($settings, 'ENABLE_NETWORK=invalid')
     try { Invoke-Client -stop } finally { [IO.File]::WriteAllLines($settings, [string[]]$options) }
     Invoke-Client -stop
     if (Get-Listener) { throw 'Port still in use after stop.' }
     if ($InstallInCleanProfile) {
+        Test-MissingClientRepair $false
         if ($UpgradePackage) { & $install -Package $UpgradePackage } else { & $install -Package $Package }
     } else {
         Invoke-Client -msi-action=prepare
@@ -189,25 +212,40 @@ try {
     $collectorId = (Get-Listener).OwningProcess
     $plugins = @(Get-Process mm-plugin-windows | Where-Object { $_.Path -eq $plugin })
     if ($InstallInCleanProfile) {
-        & $uninstall -WhatIf
+        if ((Get-Command mm-tui).Source -ne $client) { throw 'Missing global dashboard.' }
+        mm-tui --uninstall --what-if
+        if ($LASTEXITCODE) { throw 'Uninstall preview failed.' }
+        if (@(Get-ChildItem -LiteralPath $setup -Force).Count -ne 3) { throw 'Preview changed the setup files.' }
         if (!$collectorId -or (Get-Listener).OwningProcess -ne $collectorId -or $plugins.Count -ne 2 -or
             ($plugins | Where-Object HasExited) -or !(Test-Path $client)) { throw 'Uninstall preview changed the installation.' }
-        & $uninstall -Confirm:$false
+        $remove = New-Object Diagnostics.ProcessStartInfo $client, '--uninstall'
+        $remove.UseShellExecute = $false
+        $remove.RedirectStandardInput = $true
+        $remove.RedirectStandardOutput = $true
+        $uninstaller = [Diagnostics.Process]::Start($remove)
+        $output = $uninstaller.StandardOutput.ReadToEndAsync()
+        $uninstaller.StandardInput.WriteLine('Y')
+        $uninstaller.StandardInput.Close()
+        if (!$uninstaller.WaitForExit(30000) -or $uninstaller.ExitCode -or !$output.Wait(120000) -or
+            !$output.Result.Contains('Metrics Manager removed.')) { throw 'Uninstall did not complete.' }
+        if (Test-Path -LiteralPath $setup) { throw 'Setup directory was not removed.' }
+        if (Test-Path -LiteralPath $app) { throw 'Application data was not removed.' }
+        if (!(Test-Path -LiteralPath $installedPackage)) { throw 'Original test package was removed.' }
         if ((Test-Path $registration) -or (Test-Path $client) -or (Test-Path $plugin) -or
             ([string][Environment]::GetEnvironmentVariable('Path','User') -ne [string]$originalPath)) { throw 'Incomplete MSI removal or user PATH changed.' }
     } else {
         Invoke-Client -msi-action=remove
+        foreach ($path in $dashboard, $charts, $settings) {
+            if (!(Test-Path -LiteralPath $path)) { throw "Stop action removed $path" }
+        }
     }
     if ($plugins | Where-Object { !$_.WaitForExit(5000) }) { throw 'Plugin still running after uninstall.' }
     if (Get-Listener) { throw 'Collector still running after removal.' }
-    foreach ($path in $dashboard, $charts, $settings) {
-        if (!(Test-Path -LiteralPath $path)) { throw "Uninstall removed $path" }
-    }
     Write-Host "Package test passed. MSI registered and uninstalled: $InstallInCleanProfile. Elevated: $admin"
 } finally {
     try {
         if ($InstallInCleanProfile) {
-            if (Test-Path $registration) { & $uninstall -Confirm:$false }
+            if (Test-Path $registration) { & $uninstall -KeepSetup -Confirm:$false }
         } elseif (Test-Path -LiteralPath $client) {
             & $client -stop
         }

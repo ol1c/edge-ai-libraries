@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/open-edge-platform/edge-ai-libraries/microservices/metrics-manager/native/internal/lineproto"
 	"golang.org/x/sys/windows"
 )
 
@@ -169,6 +170,87 @@ func TestAdapterMemory(t *testing.T) {
 		if data, err := point.Append(nil); err != nil || string(data) != want[index] {
 			t.Fatalf("memory point %d: %q, %v", index, data, err)
 		}
+	}
+}
+
+func TestMemoryRows(t *testing.T) {
+	item := func(name string, value int64) rawCounterItem {
+		text, err := windows.UTF16PtrFromString(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rawCounterItem{name: text, first: value}
+	}
+	shared := []rawCounterItem{item("gpu", 1<<34), item("npu", 0)}
+	dedicated := []rawCounterItem{item("npu", 8), item("gpu", 0)}
+	rows := memoryRows(shared, dedicated)
+	if len(rows) != 2 || rows[0] != (memoryRow{"gpu", 1 << 34, 0}) || rows[1] != (memoryRow{"npu", 0, 8}) {
+		t.Fatalf("incorrect memory mapping: %+v", rows)
+	}
+	invalid := item("gpu", 1)
+	invalid.status = 0x800007d1
+	for _, incomplete := range [][]rawCounterItem{
+		shared[:1], {shared[0], shared[0]}, {item("other", 0), shared[1]},
+		{invalid, shared[1]}, {item("gpu", -1), shared[1]},
+	} {
+		if memoryRows(incomplete, dedicated) != nil || memoryRows(dedicated, incomplete) != nil {
+			t.Fatal("accepted incomplete memory counters")
+		}
+	}
+}
+
+func TestMemoryCounterMatchesWMI(t *testing.T) {
+	for _, object := range []string{"GPU Adapter Memory", "GPU Process Memory"} {
+		t.Run(object, func(t *testing.T) {
+			counter := openMemoryCounter(object)
+			defer counter.close()
+			index := func(rows []memoryRow) map[string]memoryRow {
+				result := make(map[string]memoryRow, len(rows))
+				for _, row := range rows {
+					result[strings.ToLower(row.Name)] = row
+				}
+				return result
+			}
+			before := index(counter.readPDH())
+			if len(before) == 0 {
+				t.Skip("no PDH memory counters")
+			}
+			rows := query[memoryRow](counter.class, "")
+			after := index(counter.readPDH())
+			matched, stable, common := 0, 0, 0
+			for _, row := range rows {
+				key := strings.ToLower(row.Name)
+				first, ok := before[key]
+				if !ok {
+					continue
+				}
+				common++
+				if first != after[key] {
+					continue
+				}
+				stable++
+				if first.SharedUsage == row.SharedUsage && first.DedicatedUsage == row.DedicatedUsage {
+					matched++
+				}
+			}
+			t.Logf("PDH %d, WMI %d, stable %d, matched %d", len(before), len(rows), stable, matched)
+			if len(rows) == 0 {
+				t.Skip("no WMI memory counters")
+			}
+			if common == 0 {
+				t.Fatal("PDH and WMI instance names differ")
+			}
+			counter.close()
+			if len(counter.read("")) == 0 {
+				t.Fatal("missing WMI fallback after closing PDH")
+			}
+			if stable == 0 {
+				t.Skip("no stable memory samples")
+			}
+			if matched == 0 || matched*10 < stable*9 {
+				t.Fatal("GPU memory values differ")
+			}
+		})
 	}
 }
 
@@ -336,7 +418,66 @@ func BenchmarkWindowsCollection(bench *testing.B) {
 			collector.proc.collect(&points)
 		}
 	})
+	if collector.sensor != nil {
+		bench.Run("pmt-temperature", func(bench *testing.B) {
+			var window temperatureWindow
+			for bench.Loop() {
+				window.add(collector.sensor.coreTemperatures())
+			}
+			if window.count == 0 {
+				bench.Skip("no PMT temperature samples")
+			}
+		})
+		bench.Run("pmt-cycle", func(bench *testing.B) {
+			collector.Options.PowerstatExtra = true
+			for bench.Loop() {
+				var points batch
+				collector.collectThermal(&points)
+				collector.membw.collect(&points, collector.sensor)
+				collector.cpu.collectPMT(&points, collector.sensor)
+				collector.sensor.collect(&points, collector.gpu != nil, collector.npu != nil)
+			}
+		})
+	}
+	if collector.gpu != nil || collector.npu != nil {
+		bench.Run("wddm-adapter-memory", func(bench *testing.B) {
+			for bench.Loop() {
+				var points batch
+				collector.collectMemory(&points, collector.memory.read(""))
+			}
+		})
+		bench.Run("wddm-nodes", func(bench *testing.B) {
+			for bench.Loop() {
+				if collector.gpu != nil {
+					for id := range collector.gpu.nodes {
+						collector.gpu.nodeUsage(id)
+					}
+				}
+				if collector.npu != nil {
+					collector.npu.nodeUsage(0)
+				}
+			}
+		})
+	}
 	if collector.gpu != nil {
+		bench.Run("wddm-pdh", func(bench *testing.B) {
+			if len(collector.gpu.engines.read()) == 0 {
+				bench.Skip("no PDH engine counters")
+			}
+			for bench.Loop() {
+				collector.gpu.engines.read()
+			}
+		})
+		bench.Run("wddm-client-memory", func(bench *testing.B) {
+			fields := make(map[uint32][]lineproto.Field)
+			for bench.Loop() {
+				clear(fields)
+				collector.gpu.collectClientMemory(fields)
+			}
+			if len(fields) == 0 {
+				bench.Skip("no GPU process memory samples")
+			}
+		})
 		bench.Run("gpu-clients", func(bench *testing.B) {
 			for bench.Loop() {
 				var points batch

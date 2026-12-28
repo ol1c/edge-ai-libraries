@@ -26,6 +26,20 @@ func init() {
 }
 
 func localCommand(flags *flag.FlagSet, options *tui.StartupOptions) (bool, error) {
+	if options.Uninstall || options.KeepSetup || options.WhatIf {
+		valid := options.Uninstall && flags.NArg() == 0
+		flags.Visit(func(option *flag.Flag) {
+			switch option.Name {
+			case "uninstall", "keep-setup", "what-if":
+			default:
+				valid = false
+			}
+		})
+		if !valid {
+			return false, errors.New("use -uninstall only with optional -keep-setup and -what-if")
+		}
+		return true, nil
+	}
 	if flags.NArg() != 0 || (options.Start || options.Stop || options.Reload) && flags.NFlag() != 1 {
 		return false, fmt.Errorf("unexpected arguments; use -start, -stop or -reload alone")
 	}
@@ -54,12 +68,22 @@ func prepareWindows(options *tui.StartupOptions) (bool, error) {
 	}
 	bin := filepath.Dir(self)
 	if !strings.EqualFold(filepath.Base(bin), "bin") {
-		if options.Start || options.Stop || options.Reload {
+		if *maintenance == "prepare" && flag.NFlag() == 1 {
+			localAppData, err := os.UserCacheDir()
+			if err != nil {
+				return true, err
+			}
+			return true, installedAt(filepath.Join(localAppData, "MetricsManager")).maintain(*maintenance, options)
+		}
+		if options.Start || options.Stop || options.Reload || options.Uninstall {
 			return false, errors.New("collector control requires the Windows MSI installation")
 		}
 		return false, nil
 	}
 	app := installedAt(filepath.Dir(bin))
+	if options.Uninstall {
+		return true, app.uninstall(options)
+	}
 	if *maintenance != "" {
 		if flag.NFlag() != 1 {
 			return true, errors.New("unexpected installer arguments")
@@ -67,6 +91,52 @@ func prepareWindows(options *tui.StartupOptions) (bool, error) {
 		return true, app.maintain(*maintenance, options)
 	}
 	return options.Start || options.Stop || options.Reload, app.manage(options)
+}
+
+func (app installation) uninstall(options *tui.StartupOptions) error {
+	script := filepath.Join(app.runtime, "uninstall-windows.ps1")
+	if _, err := os.Stat(script); err != nil {
+		return err
+	}
+	powershell := filepath.Join(os.Getenv("SystemRoot"), `System32\WindowsPowerShell\v1.0\powershell.exe`)
+	args := []string{"-NoProfile", "-File", script}
+	if options.KeepSetup {
+		args = append(args, "-KeepSetup")
+	}
+	if options.WhatIf {
+		args = append(args, "-WhatIf")
+		cmd := exec.Command(powershell, args...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		return cmd.Run()
+	}
+	name, err := windows.UTF16PtrFromString(fmt.Sprintf(`Local\MetricsManager-Uninstall-%d`, os.Getpid()))
+	if err != nil {
+		return err
+	}
+	ready, err := windows.CreateEvent(nil, 0, 0, name)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(ready)
+	cmd := exec.Command(powershell, append(args, "-WaitForClient", fmt.Sprint(os.Getpid()))...)
+	cmd.Dir = os.TempDir()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	child, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		return cmd.Wait()
+	}
+	defer windows.CloseHandle(child)
+	status, err := windows.WaitForMultipleObjects([]windows.Handle{ready, child}, false, windows.INFINITE)
+	if err != nil {
+		return err
+	}
+	if status != windows.WAIT_OBJECT_0 {
+		return cmd.Wait()
+	}
+	return cmd.Process.Release()
 }
 
 func (app installation) maintain(action string, options *tui.StartupOptions) error {

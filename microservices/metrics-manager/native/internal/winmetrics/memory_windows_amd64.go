@@ -5,11 +5,66 @@ import (
 	"unsafe"
 
 	"github.com/open-edge-platform/edge-ai-libraries/microservices/metrics-manager/native/internal/lineproto"
+	"golang.org/x/sys/windows"
 )
 
 type memoryRow struct {
 	Name                        string
 	SharedUsage, DedicatedUsage uint64
+}
+
+type memoryCounter struct {
+	*pdhQuery
+	class string
+}
+
+func openMemoryCounter(object string) memoryCounter {
+	path := `\` + object + `(*)\`
+	return memoryCounter{
+		pdhQuery: openPDH(path+"Shared Usage", path+"Dedicated Usage"),
+		class:    counterPrefix + strings.ReplaceAll(object, " ", ""),
+	}
+}
+
+func (counter memoryCounter) readPDH() []memoryRow {
+	if !counter.collect() {
+		return nil
+	}
+	return memoryRows(counter.counters[0].read(), counter.counters[1].read())
+}
+
+func memoryRows(shared, dedicated []rawCounterItem) []memoryRow {
+	if len(shared) == 0 || len(shared) != len(dedicated) {
+		return nil
+	}
+	byName := make(map[string]uint64, len(dedicated))
+	for _, item := range dedicated {
+		if !item.valid() {
+			return nil
+		}
+		byName[windows.UTF16PtrToString(item.name)] = uint64(item.first)
+	}
+	rows := make([]memoryRow, 0, len(shared))
+	for _, item := range shared {
+		if !item.valid() {
+			return nil
+		}
+		name := windows.UTF16PtrToString(item.name)
+		usage, ok := byName[name]
+		if !ok {
+			return nil
+		}
+		delete(byName, name)
+		rows = append(rows, memoryRow{name, uint64(item.first), usage})
+	}
+	return rows
+}
+
+func (counter memoryCounter) read(filter string) []memoryRow {
+	if rows := counter.readPDH(); len(rows) != 0 {
+		return rows
+	}
+	return query[memoryRow](counter.class, filter)
 }
 
 func (device *adapter) memoryLimits() (dedicated, shared uint64) {
@@ -21,8 +76,7 @@ func (device *adapter) memoryLimits() (dedicated, shared uint64) {
 }
 
 func (gpu *gpuState) collectClientMemory(fields map[uint32][]lineproto.Field) {
-	filter := "WHERE Name LIKE '%" + gpu.prefix + "'"
-	for _, row := range query[memoryRow](counterPrefix+"GPUProcessMemory", filter) {
+	for _, row := range gpu.clientMemory.read("WHERE Name LIKE '%" + gpu.prefix + "'") {
 		pid, suffix, ok := clientID(row.Name, gpu.prefix)
 		if ok && suffix == "" {
 			fields[pid] = append(fields[pid],

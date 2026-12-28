@@ -41,15 +41,21 @@ type Collector struct {
 	membw   membwState
 	gpu     *gpuState
 	npu     *npuState
+	memory  memoryCounter
 	sensor  *pmt
 	thermal *thermalSampler
 }
 
 func New() *Collector {
-	return &Collector{cpu: newCPUState(), npu: openNPU(), gpu: openGPU(), sensor: openPMT()}
+	collector := &Collector{cpu: newCPUState(), npu: openNPU(), gpu: openGPU(), sensor: openPMT()}
+	if collector.gpu != nil || collector.npu != nil {
+		collector.memory = openMemoryCounter("GPU Adapter Memory")
+	}
+	return collector
 }
 
 func (collector *Collector) Close() {
+	collector.memory.close()
 	if collector.thermal != nil {
 		collector.thermal.stop()
 	}
@@ -84,7 +90,7 @@ func (collector *Collector) Collect() []lineproto.Point {
 		gpu.collect(&points, &collector.proc)
 	}
 	if gpu != nil || npu != nil {
-		collector.collectMemory(&points, query[memoryRow](counterPrefix+"GPUAdapterMemory", ""))
+		collector.collectMemory(&points, collector.memory.read(""))
 	}
 	return points
 }

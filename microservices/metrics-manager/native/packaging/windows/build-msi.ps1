@@ -77,6 +77,7 @@ try {
         if ($LASTEXITCODE) { throw "Build failed: $name" }
     }
     Copy-Item -LiteralPath "$component\..\..\LICENSE" -Destination "$stage\LICENSE.txt"
+    Copy-Item -LiteralPath "$native\uninstall-windows.ps1" -Destination $stage
     $notice = Join-Path $stage 'third-party.txt'
     & curl.exe -fsSL --retry 2 "https://raw.githubusercontent.com/influxdata/telegraf/v$telegraf/LICENSE" -o $notice
     if ($LASTEXITCODE) { throw 'Telegraf license download failed.' }

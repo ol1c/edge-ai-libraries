@@ -15,6 +15,9 @@ import (
 
 type StartupOptions struct {
 	Start, Stop, Reload bool
+	Uninstall           bool
+	KeepSetup           bool
+	WhatIf              bool
 	Endpoint            string
 	Interval            time.Duration
 	Once                bool
@@ -31,6 +34,9 @@ func RegisterStartupFlags(flags *flag.FlagSet) *StartupOptions {
 		flags.BoolVar(&options.Start, "start", false, "start the local collector without opening the dashboard")
 		flags.BoolVar(&options.Stop, "stop", false, "stop the local collector without uninstalling it")
 		flags.BoolVar(&options.Reload, "reload", false, "validate and apply local collector options and profiles without opening the dashboard")
+		flags.BoolVar(&options.Uninstall, "uninstall", false, "remove Metrics Manager, settings, profiles, logs and the verified setup bundle")
+		flags.BoolVar(&options.KeepSetup, "keep-setup", false, "with -uninstall, retain the setup bundle only")
+		flags.BoolVar(&options.WhatIf, "what-if", false, "with -uninstall, preview removal without making changes")
 	}
 	flags.StringVar(&options.Endpoint, "endpoint", "http://127.0.0.1:9273/metrics",
 		"Prometheus exposition endpoint to read")

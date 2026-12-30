@@ -2,7 +2,6 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
-    [string]$WixBin,
     [string]$Go,
     [string]$TelegrafArchive,
     [string]$OutputDirectory = (Get-Location).Path
@@ -10,7 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Build in x64 PowerShell on Windows.' }
-Get-Command -CommandType Application -Name 'curl.exe', 'tar.exe' | Out-Null
+Get-Command -CommandType Application -Name 'curl.exe', 'tar.exe', 'makecab.exe' | Out-Null
 
 $paths = foreach ($scope in 'Process', 'Machine', 'User') {
     foreach ($entry in [Environment]::GetEnvironmentVariable('Path', $scope) -split ';') {
@@ -32,23 +31,7 @@ if (!$goPath -and !$Go) {
 if (!$goPath) { throw "Cannot find '$goCommand'. Install Go 1.25 or later, add go to PATH or specify -Go with the path to go.exe." }
 $Go = $goPath
 
-$wixDirs = if ($WixBin) {
-    $WixBin
-} else {
-    $paths
-    foreach ($scope in 'Process', 'User', 'Machine') {
-        $wixRoot = [Environment]::GetEnvironmentVariable('WIX', $scope)
-        if ($wixRoot) { "$wixRoot\bin" }
-    }
-    "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin"
-    "$env:ProgramFiles\WiX Toolset v3.14\bin"
-    "$HOME\WiX314"
-}
-$WixBin = $wixDirs | Where-Object {
-    (Test-Path -LiteralPath "$_\candle.exe" -PathType Leaf) -and (Test-Path -LiteralPath "$_\light.exe" -PathType Leaf)
-} | Select-Object -First 1
-if (!$WixBin) { throw 'WiX 3 not found. Add its bin directory to PATH, set WIX or specify -WixBin containing both candle.exe and light.exe.' }
-Write-Verbose "Go: $Go; WiX: $WixBin"
+Write-Verbose "Go: $Go"
 $native = (Resolve-Path "$PSScriptRoot\..\..").Path
 $component = Split-Path $native
 $versions = Get-Content "$component\versions.env" | ConvertFrom-StringData
@@ -86,10 +69,10 @@ try {
     Add-Content -LiteralPath $notice -Encoding UTF8 -Value "`nTelegraf $telegraf (https://github.com/influxdata/telegraf)`nGo modules:"
     $modules | Sort-Object -Unique | Add-Content -LiteralPath $notice -Encoding UTF8
     Copy-Item -LiteralPath "$PSScriptRoot\telegraf-windows.conf", "$PSScriptRoot\metrics-options.conf", "$native\packaging\etc\tui-dashboard.json", "$native\packaging\etc\tui-charts.json" -Destination $stage
-    & "$WixBin\candle.exe" -nologo -arch x64 "-dVersion=$Version" "-dStage=$stage" -out "$stage\package.wixobj" "$PSScriptRoot\package.wxs"
-    if ($LASTEXITCODE) { throw 'WiX compilation failed.' }
-    & "$WixBin\light.exe" -nologo -spdb -out $msi "$stage\package.wixobj"
-    if ($LASTEXITCODE) { throw 'WiX linking failed.' }
+    $package = Join-Path $stage 'metrics-manager.msi'
+    & $Go run -C $native -mod=readonly ./cmd/mm-msi-builder -stage $stage -version $Version
+    if ($LASTEXITCODE) { throw 'Windows Installer package generation failed.' }
+    Move-Item -LiteralPath $package -Destination $msi -Force
     Get-Item -LiteralPath $msi
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force
